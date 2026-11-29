@@ -181,6 +181,13 @@ _SESSION_POOL: dict[_SessionPoolKey, deque[tuple[float, requests.Session]]] = {}
 _SESSION_POOL_LOCK = threading.Lock()
 _SESSION_POOL_MAX_PER_KEY = 128
 _SESSION_POOL_IDLE_TTL_SECS = 240.0
+_BOOTSTRAP_403_MAX_RETRIES = 2
+_IMAGE_DOWNLOAD_MAX_RETRIES = 2
+_IMAGE_DOWNLOAD_RETRY_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+# 进程级 PoW 资源缓存：首页偶发未解析出脚本时作为兜底，减少回退到旧默认脚本的概率
+_POW_RESOURCES_CACHE_LOCK = threading.Lock()
+_POW_RESOURCES_CACHE_TTL_SECS = 600.0
+_POW_RESOURCES_CACHE: tuple[float, list[str], str] | None = None
 
 
 class _PooledSession(requests.Session):
@@ -303,6 +310,11 @@ class OpenAIBackendAPI:
         self.access_token = access_token
         self.account = account_service.get_account(self.access_token) if self.access_token else {}
         self.account = self.account if isinstance(self.account, dict) else {}
+        raw_fp = self.account.get("fp")
+        self._has_custom_ua = bool(
+            str(self.account.get("user-agent") or "").strip()
+            or (isinstance(raw_fp, dict) and any(str(k).lower() == "user-agent" and str(v or "").strip() for k, v in raw_fp.items()))
+        )
         self.fp = self._build_fp()
         self.user_agent = self.fp["user-agent"]
         self.device_id = self.fp["oai-device-id"]
@@ -314,6 +326,7 @@ class OpenAIBackendAPI:
             account=self.account,
             impersonate=self.fp["impersonate"],
             verify=True,
+            upstream=True,
         )
         self._reset_status_codes = proxy_settings.get_profile(
             account=self.account,
@@ -323,6 +336,10 @@ class OpenAIBackendAPI:
             self._session_kwargs,
             self._reset_status_codes,
         )
+        self._apply_default_session_headers()
+
+    def _apply_default_session_headers(self) -> None:
+        """为当前 session 写入默认的 ChatGPT Web 基础请求头。"""
         self.session.headers.update({
             "User-Agent": self.user_agent,
             "Origin": self.base_url,
@@ -351,6 +368,47 @@ class OpenAIBackendAPI:
         })
         if self.access_token:
             self.session.headers["Authorization"] = f"Bearer {self.access_token}"
+
+    def _apply_clearance_headers(self, headers: Dict[str, str], target_url: str | None = None) -> Dict[str, str]:
+        """按 proxy_runtime 配置注入 clearance Cookie，并在未自定义 UA 时对齐 clearance User-Agent。"""
+        profile = proxy_settings.get_profile(account=self.account, upstream=True)
+        if not profile.clearance_enabled:
+            return headers
+        candidate = dict(headers)
+        fallback_ua = ""
+        if not self._has_custom_ua:
+            for key in list(candidate.keys()):
+                if key.lower() == "user-agent":
+                    fallback_ua = str(candidate.pop(key) or "")
+                    break
+        merged = proxy_settings.build_headers(
+            headers=candidate,
+            target_url=target_url or self.base_url,
+            account=self.account,
+            upstream=True,
+        )
+        result = {str(k): str(v) for k, v in merged.items()}
+        if not self._has_custom_ua:
+            if any(k.lower() == "user-agent" for k in result):
+                for k, v in result.items():
+                    if k.lower() == "user-agent" and v:
+                        self.user_agent = v
+                        break
+            elif fallback_ua:
+                result["User-Agent"] = fallback_ua
+        return result
+
+    def _reset_session(self) -> None:
+        """销毁当前受损连接并换取全新 Session，用于 403 风控后重试。"""
+        old_session = getattr(self, "session", None)
+        if old_session is not None:
+            _destroy_session(old_session)
+        self._session_pool_key, self.session = _checkout_session(
+            self._session_kwargs,
+            self._reset_status_codes,
+        )
+        self._closed = False
+        self._apply_default_session_headers()
 
     def _active_request_deadline(self) -> float | None:
         for attr_name in ("request_deadline", "image_request_deadline"):
@@ -549,7 +607,7 @@ class OpenAIBackendAPI:
                 headers["ChatGPT-Account-Id"] = account_id
         if extra:
             headers.update(extra)
-        return headers
+        return self._apply_clearance_headers(headers, target_url=self.base_url + path)
 
     @staticmethod
     def _extract_feature_limit(limits_progress: list[Any], feature_name: str) -> tuple[int | None, str | None]:
@@ -686,7 +744,7 @@ class OpenAIBackendAPI:
 
     def _bootstrap_headers(self) -> Dict[str, str]:
         """构造首页预热请求头。"""
-        return {
+        headers = {
             "User-Agent": self.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
@@ -699,6 +757,7 @@ class OpenAIBackendAPI:
             "Sec-Fetch-User": "?1",
             "Upgrade-Insecure-Requests": "1",
         }
+        return self._apply_clearance_headers(headers, target_url=self.base_url + "/")
 
     def _build_requirements(self, data: Dict[str, Any], source_p: str = "") -> ChatRequirements:
         """把 sentinel 响应整理成后续对话需要的 token 集合。"""
@@ -2967,12 +3026,38 @@ class OpenAIBackendAPI:
         return self._resolve_image_urls(conversation_id, file_ids, sediment_ids)
 
     def download_image_bytes(self, urls: list[str]) -> list[bytes]:
+        """下载图片字节，对瞬态 5xx/429/网络异常在剩余超时预算内做有限次短退避重试。"""
         images = []
         for url in urls:
-            response = self.session.get(url, timeout=self._deadline_timeout_secs(120))
-            ensure_ok(response, "image_download")
-            if response.content not in images:
-                images.append(response.content)
+            for attempt in range(_IMAGE_DOWNLOAD_MAX_RETRIES + 1):
+                try:
+                    response = self.session.get(url, timeout=self._deadline_timeout_secs(120))
+                    ensure_ok(response, "image_download")
+                    if response.content not in images:
+                        images.append(response.content)
+                    break
+                except Exception as exc:
+                    retryable = (
+                        isinstance(exc, UpstreamHTTPError)
+                        and exc.status_code in _IMAGE_DOWNLOAD_RETRY_STATUS_CODES
+                    ) or not isinstance(exc, (UpstreamHTTPError, TimeoutError))
+                    if attempt >= _IMAGE_DOWNLOAD_MAX_RETRIES or not retryable:
+                        raise
+                    wait_secs = 1.0 * (attempt + 1)
+                    deadline = self._active_request_deadline()
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 1.0:
+                            raise
+                        wait_secs = min(wait_secs, max(0.0, remaining - 0.5))
+                    logger.warning({
+                        "event": "image_download_retry",
+                        "attempt": attempt + 1,
+                        "wait_secs": round(wait_secs, 3),
+                        "error": str(exc)[:200],
+                    })
+                    if wait_secs > 0:
+                        time.sleep(wait_secs)
         return images
 
     def stream_conversation(
@@ -3093,16 +3178,62 @@ class OpenAIBackendAPI:
                     pass
 
     def _bootstrap(self) -> None:
-        """预热首页，并提取 PoW 相关脚本引用。"""
-        response = self.session.get(
-            self.base_url + "/",
-            headers=self._bootstrap_headers(),
-            timeout=self._deadline_timeout_secs(30),
-        )
-        ensure_ok(response, "bootstrap")
-        self.pow_script_sources, self.pow_data_build = parse_pow_resources(response.text)
-        if not self.pow_script_sources:
-            self.pow_script_sources = [DEFAULT_POW_SCRIPT]
+        """预热首页并提取 PoW 脚本引用；遇到 403 时重建干净连接并按需刷新 clearance 后重试。"""
+        global _POW_RESOURCES_CACHE
+        for attempt in range(_BOOTSTRAP_403_MAX_RETRIES + 1):
+            response = self.session.get(
+                self.base_url + "/",
+                headers=self._bootstrap_headers(),
+                timeout=self._deadline_timeout_secs(30),
+            )
+            if response.status_code == 403 and attempt < _BOOTSTRAP_403_MAX_RETRIES:
+                deadline = self._active_request_deadline()
+                remaining = (deadline - time.monotonic()) if deadline is not None else 30.0
+                if remaining <= 1.5:
+                    ensure_ok(response, "bootstrap")
+                logger.warning({
+                    "event": "bootstrap_403_retry",
+                    "attempt": attempt + 1,
+                    "remaining_secs": round(remaining, 2),
+                })
+                self._reset_session()
+                profile = proxy_settings.get_profile(account=self.account, upstream=True)
+                if profile.clearance_enabled:
+                    proxy_settings.invalidate_clearance(
+                        target_url=self.base_url + "/",
+                        account=self.account,
+                        upstream=True,
+                    )
+                    try:
+                        proxy_settings.refresh_clearance(
+                            target_url=self.base_url + "/",
+                            account=self.account,
+                            force=True,
+                            upstream=True,
+                        )
+                    except Exception as refresh_exc:
+                        logger.warning({
+                            "event": "bootstrap_clearance_refresh_failed",
+                            "error": str(refresh_exc)[:200],
+                        })
+                wait_secs = min(0.5 * (attempt + 1), max(0.0, remaining - 1.0))
+                if wait_secs > 0:
+                    time.sleep(wait_secs)
+                continue
+            ensure_ok(response, "bootstrap")
+            self.pow_script_sources, self.pow_data_build = parse_pow_resources(response.text)
+            now = time.monotonic()
+            if self.pow_script_sources:
+                with _POW_RESOURCES_CACHE_LOCK:
+                    _POW_RESOURCES_CACHE = (now, list(self.pow_script_sources), self.pow_data_build)
+            else:
+                with _POW_RESOURCES_CACHE_LOCK:
+                    cached = _POW_RESOURCES_CACHE
+                if cached is not None and now - cached[0] <= _POW_RESOURCES_CACHE_TTL_SECS:
+                    self.pow_script_sources, self.pow_data_build = list(cached[1]), cached[2]
+                else:
+                    self.pow_script_sources = [DEFAULT_POW_SCRIPT]
+            return
 
     def _get_chat_requirements(self) -> ChatRequirements:
         """获取当前模式对话所需的 sentinel token（prepare + finalize 两步流程）。"""

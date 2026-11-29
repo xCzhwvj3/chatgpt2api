@@ -38,6 +38,7 @@ from utils.ui_markup import strip_ui_markup
 
 
 TEXT_UPLOAD_LIMIT_MAX_RETRIES = 2
+TEXT_FORBIDDEN_MAX_RETRIES = 2
 
 
 class ImageGenerationError(Exception):
@@ -139,6 +140,14 @@ def is_image_concurrency_error(error: BaseException) -> bool:
         return False
     text = upstream_error_body_text(error).lower()
     return "concurrency_limit" in text or "too many concurrent" in text or "throttled" in text
+
+
+def is_upstream_403_error(error: BaseException) -> bool:
+    """识别上游 403 风控/WAF 拒绝错误，便于与账号本身失效区分。"""
+    if isinstance(error, UpstreamHTTPError):
+        return error.status_code == 403
+    text = str(error or "").lower()
+    return "status=403" in text or "http 403" in text
 
 
 def _image_remaining_timeout_secs(backend: object) -> float:
@@ -1086,6 +1095,7 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
         can_reuse_initial = False
     emitted = False
     upload_limit_retries = 0
+    forbidden_retries = 0
     started_at = time.monotonic()
     last_delta_at = 0.0
     delta_count = 0
@@ -1151,6 +1161,19 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
                             continue
                     raise
                 error_message = str(exc)
+                if not emitted and is_upstream_403_error(exc):
+                    forbidden_retries += 1
+                    if forbidden_retries <= TEXT_FORBIDDEN_MAX_RETRIES and request_deadline > time.monotonic():
+                        wait_secs = min(0.8 * forbidden_retries, 3.0)
+                        logger.warning({
+                            "event": "text_forbidden_retry",
+                            "attempt": forbidden_retries,
+                            "wait_secs": wait_secs,
+                        })
+                        if token:
+                            attempted_tokens.discard(token)
+                        _sleep_until_deadline(request_deadline, wait_secs)
+                        continue
                 if token and not emitted and is_token_invalid_error(error_message):
                     refreshed_token = account_service.refresh_access_token(token, force=True, event="text_stream")
                     if refreshed_token and refreshed_token != token and refreshed_token not in attempted_tokens:
@@ -1314,7 +1337,7 @@ def stream_image_outputs(
                     "conversation_id": conversation_id,
                     "error": repr(exc)[:300],
                 })
-        if file_ids or sediment_ids:
+        if file_ids or sediment_ids or conversation_id:
             logger.info({
                 "event": "image_stream_hard_timeout_rescued",
                 "conversation_id": conversation_id,
@@ -1325,8 +1348,9 @@ def stream_image_outputs(
             previous_deadline = getattr(backend, "image_request_deadline", None)
             backend.image_request_deadline = time.monotonic() + 15.0
             try:
+                need_short_poll = not file_ids and not sediment_ids
                 image_urls = backend.resolve_conversation_image_urls(
-                    conversation_id, file_ids, sediment_ids, poll=False,
+                    conversation_id, file_ids, sediment_ids, poll=need_short_poll,
                 )
                 if image_urls:
                     if request.progress_callback:
@@ -1571,8 +1595,11 @@ def stream_image_outputs(
                     })
                     # 如果还有重试次数且不是超时/内容违规错误，继续重试
                     if poll_attempt < MAX_POLL_RETRIES and not isinstance(exc, (ImagePollTimeoutError, ImageContentPolicyError)):
-                        # 递增退避：30s, 60s, 90s
-                        backoff = 30.0 * poll_attempt
+                        remaining = _image_remaining_timeout_secs(backend)
+                        if remaining <= 5.0:
+                            break
+                        # 退避不超过剩余预算的一半，避免把剩余时间全部耗在 sleep 上
+                        backoff = min(15.0 * poll_attempt, remaining / 2.0)
                         logger.info({
                             "event": "image_model_text_reply_poll_retry",
                             "conversation_id": conversation_id,
@@ -1686,8 +1713,11 @@ def stream_image_outputs(
                 })
                 # 如果还有重试次数且不是超时/内容违规错误，继续重试
                 if poll_attempt < MAX_FALLBACK_POLL_RETRIES and not isinstance(exc, (ImagePollTimeoutError, ImageContentPolicyError)):
-                    # 递增退避：30s, 60s
-                    backoff = 30.0 * poll_attempt
+                    remaining = _image_remaining_timeout_secs(backend)
+                    if remaining <= 5.0:
+                        break
+                    # 退避不超过剩余预算的一半，避免把剩余时间全部耗在 sleep 上
+                    backoff = min(15.0 * poll_attempt, remaining / 2.0)
                     logger.info({
                         "event": "image_stream_retry_poll_retry",
                         "conversation_id": conversation_id,
@@ -1809,6 +1839,8 @@ def _generate_single_image(
     MAX_CONCURRENCY_RETRIES = 3
     # 文件上传配额耗尽最大换号次数（不原地等待）
     MAX_UPLOAD_LIMIT_RETRIES = 3
+    # 上游 403 风控错误最大重试次数（不拉黑账号）
+    MAX_FORBIDDEN_RETRIES = 2
 
     text_reply_retry_count = 0
     tls_retry_count = 0
@@ -1816,6 +1848,7 @@ def _generate_single_image(
     poll_timeout_retry_count = 0
     concurrency_retry_count = 0
     upload_limit_retry_count = 0
+    forbidden_retry_count = 0
     account_email = ""
     total_timeout_secs = float(config.image_poll_timeout_secs)
     request_deadline = time.monotonic() + total_timeout_secs
@@ -2019,11 +2052,17 @@ def _generate_single_image(
             raise
         except Exception as exc:
             upload_limited = is_upload_limit_error(exc)
+            forbidden_403 = is_upstream_403_error(exc)
             cooldown_secs = float(config.image_timeout_retry_secs) if (
                 isinstance(exc, ImageStreamHardTimeoutError)
                 or (not upload_limited and is_image_concurrency_error(exc))
             ) else 0.0
-            account_service.mark_image_result(token, False, cooldown_secs=cooldown_secs)
+            account_service.mark_image_result(
+                token,
+                False,
+                cooldown_secs=cooldown_secs,
+                penalize=not forbidden_403,
+            )
             if upload_limited:
                 account_service.mark_upload_rate_limited(token, reason=str(exc))
             last_error = str(exc)
@@ -2110,6 +2149,21 @@ def _generate_single_image(
                     _sleep_until_deadline(request_deadline, wait_secs)
                     continue
             # 连接超时错误（curl 28）：同账号短等待重试，不切换账号
+            if not emitted_for_token and forbidden_403:
+                forbidden_retry_count += 1
+                if forbidden_retry_count <= MAX_FORBIDDEN_RETRIES and request_deadline > time.monotonic():
+                    wait_secs = min(1.0 * forbidden_retry_count, 3.0)
+                    logger.warning({
+                        "event": "image_stream_forbidden_retry",
+                        "request_token": token,
+                        "account_email": account_email,
+                        "retry_count": forbidden_retry_count,
+                        "index": index,
+                        "wait_secs": wait_secs,
+                        "error": last_error[:200],
+                    })
+                    _sleep_until_deadline(request_deadline, wait_secs)
+                    continue
             if not emitted_for_token and is_connection_timeout_error(last_error):
                 conn_timeout_retry_count += 1
                 if conn_timeout_retry_count <= MAX_CONN_TIMEOUT_RETRIES and request_deadline > time.monotonic():

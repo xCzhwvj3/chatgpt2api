@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -322,6 +323,9 @@ class OpenAIBackendAPI:
         self.pow_script_sources: list[str] = []
         self.pow_data_build = ""
         self.progress_callback: Callable[[str], None] | None = None
+        # 记录本次图生图请求上传的参考图 ID 与内容哈希，防止上游未生图时把原图误当结果返回
+        self._uploaded_reference_file_ids: set[str] = set()
+        self._uploaded_reference_hashes: set[str] = set()
         self._session_kwargs = proxy_settings.build_session_kwargs(
             account=self.account,
             impersonate=self.fp["impersonate"],
@@ -1365,6 +1369,7 @@ class OpenAIBackendAPI:
             "mime_type": mime_type,
             "width": width,
             "height": height,
+            "sha256": hashlib.sha256(data).hexdigest(),
         }
 
     def _start_image_generation(
@@ -2484,6 +2489,24 @@ class OpenAIBackendAPI:
         return file_ids, sediment_ids
 
     @classmethod
+    def _extract_user_uploaded_image_ids(cls, data: Dict[str, Any]) -> set[str]:
+        """提取对话文档中用户消息上传的参考图 ID，避免被误认为模型生成结果。"""
+        mapping = data.get("mapping") or {}
+        uploaded_ids: set[str] = set()
+        for node in mapping.values():
+            message = (node or {}).get("message") or {}
+            author = message.get("author") or {}
+            if str(author.get("role") or "").strip().lower() != "user":
+                continue
+            file_ids, sediment_ids = cls._extract_image_reference_ids({
+                "content": message.get("content") or {},
+                "metadata": message.get("metadata") or {},
+            })
+            uploaded_ids.update(file_ids)
+            uploaded_ids.update(sediment_ids)
+        return uploaded_ids
+
+    @classmethod
     def _has_image_asset_pointer(cls, payload: Any) -> bool:
         if isinstance(payload, dict):
             if str(payload.get("content_type") or "") == "image_asset_pointer":
@@ -2499,6 +2522,8 @@ class OpenAIBackendAPI:
     def _extract_image_tool_records(self, data: Dict[str, Any]) -> list[Dict[str, Any]]:
         """从 conversation 明细里提取图片工具输出记录。"""
         mapping = data.get("mapping") or {}
+        excluded_ids = set(getattr(self, "_uploaded_reference_file_ids", set())) | self._extract_user_uploaded_image_ids(data)
+        non_image_tools = {"python", "pythoncaascottool", "web", "browser", "search"}
         records = []
         for message_id, node in mapping.items():
             message = (node or {}).get("message") or {}
@@ -2510,16 +2535,24 @@ class OpenAIBackendAPI:
                 continue
             # 新版上游生图工具消息使用工具名 t2uay3k.sj1i4kz 或 image_gen_title 标识，不再附带 async_task_type
             author_name = str(author.get("name") or "").strip()
+            author_name_lower = author_name.lower()
             is_image_gen = (
                 metadata.get("async_task_type") == "image_gen"
                 or author_name == "t2uay3k.sj1i4kz"
+                or "image_gen" in author_name_lower
+                or "dalle" in author_name_lower
                 or bool(metadata.get("image_gen_title"))
             )
+            if role == "tool" and not is_image_gen and author_name_lower in non_image_tools:
+                continue
             has_asset_pointer = self._has_image_asset_pointer(content) or self._has_image_asset_pointer(metadata)
-            if role == "assistant" and not (is_image_gen or has_asset_pointer):
+            if not (is_image_gen or has_asset_pointer):
                 continue
             file_ids, sediment_ids = self._extract_image_reference_ids({"content": content, "metadata": metadata})
-            if not is_image_gen and not has_asset_pointer and not file_ids and not sediment_ids:
+            if excluded_ids:
+                file_ids = [item for item in file_ids if item not in excluded_ids]
+                sediment_ids = [item for item in sediment_ids if item not in excluded_ids]
+            if not file_ids and not sediment_ids:
                 continue
             records.append(
                 {"message_id": message_id, "create_time": message.get("create_time") or 0, "file_ids": file_ids,
@@ -2584,8 +2617,9 @@ class OpenAIBackendAPI:
         initial_wait = float(config.image_poll_initial_wait_secs)
         file_ids: list[str] = []
         sediment_ids: list[str] = []
-        self._add_unique(file_ids, initial_file_ids or [])
-        self._add_unique(sediment_ids, initial_sediment_ids or [])
+        excluded_ids = set(getattr(self, "_uploaded_reference_file_ids", set()))
+        self._add_unique(file_ids, [item for item in (initial_file_ids or []) if item not in excluded_ids])
+        self._add_unique(sediment_ids, [item for item in (initial_sediment_ids or []) if item not in excluded_ids])
         has_initial_ids = bool(file_ids or sediment_ids)
         last_hit_key: tuple[tuple[str, ...], tuple[str, ...]] | None = (
             (tuple(file_ids), tuple(sediment_ids)) if has_initial_ids else None
@@ -2967,8 +3001,9 @@ class OpenAIBackendAPI:
             poll: bool = True,
             poll_timeout_secs: float | None = None,
     ) -> list[str]:
-        file_ids = [item for item in file_ids if item != "file_upload"]
-        sediment_ids = list(sediment_ids)
+        excluded_ids = set(getattr(self, "_uploaded_reference_file_ids", set()))
+        file_ids = [item for item in file_ids if item != "file_upload" and item not in excluded_ids]
+        sediment_ids = [item for item in sediment_ids if item not in excluded_ids]
         timeout = poll_timeout_secs if poll_timeout_secs is not None else config.image_poll_timeout_secs
         # 当 check-before-hit 和 settle 均已关闭，且 SSE 已给出 file_ids 时，
         # 跳过轮询直接解析 URL，省去 initial_wait + 轮询耗时。
@@ -3028,13 +3063,21 @@ class OpenAIBackendAPI:
     def download_image_bytes(self, urls: list[str]) -> list[bytes]:
         """下载图片字节，对瞬态 5xx/429/网络异常在剩余超时预算内做有限次短退避重试。"""
         images = []
+        excluded_hashes = set(getattr(self, "_uploaded_reference_hashes", set()))
         for url in urls:
             for attempt in range(_IMAGE_DOWNLOAD_MAX_RETRIES + 1):
                 try:
                     response = self.session.get(url, timeout=self._deadline_timeout_secs(120))
                     ensure_ok(response, "image_download")
-                    if response.content not in images:
-                        images.append(response.content)
+                    content = response.content
+                    if excluded_hashes and hashlib.sha256(content).hexdigest() in excluded_hashes:
+                        logger.warning({
+                            "event": "image_download_skipped_identical_reference",
+                            "url": url[:200],
+                        })
+                        break
+                    if content not in images:
+                        images.append(content)
                     break
                 except Exception as exc:
                     retryable = (
@@ -3115,6 +3158,12 @@ class OpenAIBackendAPI:
             raise RuntimeError("access_token is required for image endpoints")
         self._report_progress("uploading")
         references = [self._upload_image(image, f"image_{idx}.png") for idx, image in enumerate(images, start=1)]
+        self._uploaded_reference_file_ids = {
+            str(item.get("file_id") or "") for item in references if item.get("file_id")
+        }
+        self._uploaded_reference_hashes = {
+            str(item.get("sha256") or "") for item in references if item.get("sha256")
+        }
         self._report_progress("bootstrapping")
         self._bootstrap()
         self._report_progress("getting_token")

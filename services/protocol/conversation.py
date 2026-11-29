@@ -1321,8 +1321,9 @@ def stream_image_outputs(
         stream_hard_timeout = exc
 
     conversation_id = str(last.get("conversation_id") or "")
-    file_ids = [str(item) for item in last.get("file_ids") or []]
-    sediment_ids = [str(item) for item in last.get("sediment_ids") or []]
+    uploaded_reference_ids = set(getattr(backend, "_uploaded_reference_file_ids", set()))
+    file_ids = [str(item) for item in last.get("file_ids") or [] if str(item) not in uploaded_reference_ids]
+    sediment_ids = [str(item) for item in last.get("sediment_ids") or [] if str(item) not in uploaded_reference_ids]
     if stream_hard_timeout is not None:
         # SSE 命中硬超时时，优先抢救流中已收到的资产或做一次短快照检查，避免丢弃已生成的图片
         if not file_ids and not sediment_ids and conversation_id:
@@ -1519,6 +1520,11 @@ def stream_image_outputs(
             {"b64_json": base64.b64encode(image_data).decode("ascii")}
             for image_data in backend.download_image_bytes(image_urls)
         ]
+        if not image_items:
+            raise ImageGenerationError(
+                "上游未正常生成新图片（返回结果与上传参考图一致或为空）",
+                conversation_id=conversation_id,
+            )
         data = format_image_result(
             image_items,
             request.prompt,
@@ -1529,7 +1535,11 @@ def stream_image_outputs(
         if data:
             _remove_image_conversation_later(backend, conversation_id)
             yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=data, conversation_id=conversation_id)
-        return
+            return
+        raise ImageGenerationError(
+            "上游未正常生成可访问的图片结果",
+            conversation_id=conversation_id,
+        )
 
     if message:
         # 检测模型是否返回了文本描述（含 referenced_image_ids）而非实际生成图片
@@ -1622,6 +1632,11 @@ def stream_image_outputs(
                         {"b64_json": base64.b64encode(image_data).decode("ascii")}
                         for image_data in backend.download_image_bytes(image_urls)
                     ]
+                    if not image_items:
+                        raise ImageGenerationError(
+                            "上游未正常生成新图片（返回结果与上传参考图一致或为空）",
+                            conversation_id=conversation_id,
+                        )
                     data = format_image_result(
                         image_items,
                         request.prompt,

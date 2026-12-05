@@ -288,9 +288,8 @@ def stream_image_chat_completion(image_outputs: Iterable[ImageOutput], model: st
 
 
 def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
+    # 按接口职责分流：/v1/chat/completions 仅处理普通文本对话（含联网搜索），生图统一由 /v1/images/* 负责
     if body.get("stream"):
-        if is_image_chat_request(body):
-            return image_chat_events(body)
         model, messages = text_chat_parts(body)
         if is_web_search_chat_request(body) and not has_unsupported_tools(body, WEB_SEARCH_TOOL_TYPES):
             return stream_web_search_chat_completion(messages, model)
@@ -300,8 +299,6 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
             key,
             lambda: stream_text_chat_completion(text_backend(), messages, model, thinking_effort),
         )
-    if is_image_chat_request(body):
-        return image_chat_response(body)
     model, messages = text_chat_parts(body)
     if is_web_search_chat_request(body) and not has_unsupported_tools(body, WEB_SEARCH_TOOL_TYPES):
         return web_search_chat_response(messages, model)

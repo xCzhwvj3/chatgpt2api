@@ -731,7 +731,8 @@ class OpenAIBackendAPI:
             "limits_progress": limits_progress,
             "default_model_slug": init_payload.get("default_model_slug"),
             "restore_at": effective_restore_at,
-            "status": "限流" if (quota == 0 or upload_exhausted) else "正常",
+            # 三维度限流由 AccountService 统一综合判定，避免单维度耗尽误标全局限流
+            "status": "正常",
         }
         logger.debug({
             "event": "backend_user_info_result",

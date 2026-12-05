@@ -240,6 +240,23 @@ def is_upload_limit_error(error: BaseException) -> bool:
     )
 
 
+def is_upstream_429_error(error: BaseException) -> bool:
+    """识别上游 429 / 额度限流错误，排除已单独分类的文件上传上限错误。"""
+    if is_upload_limit_error(error):
+        return False
+    if isinstance(error, UpstreamHTTPError):
+        if error.status_code == 429:
+            return True
+        text = upstream_error_body_text(error).lower()
+        return "rate_limit_exceeded" in text or "too many requests" in text
+    text = str(error or "").lower()
+    return (
+        "status=429" in text
+        or "http 429" in text
+        or "rate_limit_exceeded" in text
+    )
+
+
 def sse_json_stream(items) -> Iterator[str]:
     yield ": stream-open\n\n"
     try:

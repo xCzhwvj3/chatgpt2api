@@ -102,11 +102,42 @@ function formatCompact(value: number) {
   return String(value);
 }
 
+function isCooldownActive(value?: string | null): boolean {
+  if (!value) {
+    return false;
+  }
+  const ts = new Date(value).getTime();
+  return !Number.isNaN(ts) && ts > Date.now();
+}
+
+function isAccountTextAvailable(account: Account): boolean {
+  if (account.status === "禁用" || account.status === "异常") {
+    return false;
+  }
+  if (isCooldownActive(account.text_limited_until)) {
+    return false;
+  }
+  if (account.text_limited_until) {
+    return true;
+  }
+  return account.text_available !== false;
+}
+
+function getAccountImageQuota(account: Account): number {
+  if (isCooldownActive(account.image_limited_until)) {
+    return 0;
+  }
+  return Math.max(0, account.quota);
+}
+
 function formatQuota(account: Account) {
-  return String(Math.max(0, account.quota));
+  return String(getAccountImageQuota(account));
 }
 
 function getAccountUploadQuota(account: Account): number | null {
+  if (isCooldownActive(account.upload_limited_until)) {
+    return 0;
+  }
   if (typeof account.upload_quota === "number" && !Number.isNaN(account.upload_quota)) {
     return Math.max(0, account.upload_quota);
   }
@@ -1079,6 +1110,7 @@ function AccountsPageContent() {
                     <th className="w-24 px-4 py-3">状态</th>
                     <th className="w-56 px-4 py-3">账号信息</th>
                     <th className="w-32 px-4 py-3">创建时间</th>
+                    <th className="w-24 px-4 py-3">文本对话</th>
                     <th className="w-24 px-4 py-3">生图额度</th>
                     <th className="w-24 px-4 py-3">上传额度</th>
                     <th className="w-40 px-4 py-3">恢复时间</th>
@@ -1161,13 +1193,56 @@ function AccountsPageContent() {
                           })()}
                         </td>
                         <td className="px-4 py-3">
-                          <Badge variant="info" className="rounded-md">
-                            {formatQuota(account)}
-                          </Badge>
+                          {(() => {
+                            const textAvailable = isAccountTextAvailable(account);
+                            const textCooldown = isCooldownActive(account.text_limited_until);
+                            const textRestore = textCooldown ? formatRestoreAt(account.text_limited_until) : null;
+                            return (
+                              <Badge
+                                variant={textAvailable ? "secondary" : "warning"}
+                                className={
+                                  textAvailable
+                                    ? "rounded-md bg-emerald-50 text-emerald-700"
+                                    : "rounded-md"
+                                }
+                                title={
+                                  textRestore
+                                    ? `文本对话冷却至 ${textRestore.absolute}（${textRestore.relative}）`
+                                    : textAvailable
+                                      ? "文本对话可用"
+                                      : "文本对话不可用"
+                                }
+                              >
+                                {textAvailable ? "可用" : textCooldown ? "冷却中" : "不可用"}
+                              </Badge>
+                            );
+                          })()}
+                        </td>
+                        <td className="px-4 py-3">
+                          {(() => {
+                            const imageQuota = getAccountImageQuota(account);
+                            const imageCooldown = isCooldownActive(account.image_limited_until);
+                            const imageRestore = imageCooldown ? formatRestoreAt(account.image_limited_until) : null;
+                            return (
+                              <Badge
+                                variant={imageQuota === 0 ? "warning" : "info"}
+                                className="rounded-md"
+                                title={
+                                  imageRestore
+                                    ? `生图冷却至 ${imageRestore.absolute}（${imageRestore.relative}）`
+                                    : undefined
+                                }
+                              >
+                                {formatQuota(account)}
+                              </Badge>
+                            );
+                          })()}
                         </td>
                         <td className="px-4 py-3">
                           {(() => {
                             const uploadQuota = getAccountUploadQuota(account);
+                            const uploadCooldown = isCooldownActive(account.upload_limited_until);
+                            const uploadRestore = uploadCooldown ? formatRestoreAt(account.upload_limited_until) : null;
                             return (
                               <Badge
                                 variant={uploadQuota === 0 ? "warning" : "secondary"}
@@ -1175,6 +1250,11 @@ function AccountsPageContent() {
                                   uploadQuota === 0
                                     ? "rounded-md"
                                     : "rounded-md bg-violet-50 text-violet-700"
+                                }
+                                title={
+                                  uploadRestore
+                                    ? `上传冷却至 ${uploadRestore.absolute}（${uploadRestore.relative}）`
+                                    : undefined
                                 }
                               >
                                 {formatUploadQuota(account)}
@@ -1184,6 +1264,30 @@ function AccountsPageContent() {
                         </td>
                         <td className="px-4 py-3 text-xs leading-5 text-stone-500">
                           {(() => {
+                            const cooldownItems = [
+                              isCooldownActive(account.text_limited_until)
+                                ? { label: "文本", restore: formatRestoreAt(account.text_limited_until) }
+                                : null,
+                              isCooldownActive(account.image_limited_until)
+                                ? { label: "生图", restore: formatRestoreAt(account.image_limited_until) }
+                                : null,
+                              isCooldownActive(account.upload_limited_until)
+                                ? { label: "上传", restore: formatRestoreAt(account.upload_limited_until) }
+                                : null,
+                            ].filter((item): item is { label: string; restore: { absolute: string; relative: string } } => Boolean(item));
+
+                            if (cooldownItems.length > 0) {
+                              return (
+                                <div className="space-y-1">
+                                  {cooldownItems.map((item) => (
+                                    <div key={item.label} className="leading-4" title={item.restore.absolute}>
+                                      <span className="font-medium text-amber-700">{item.label}</span>{" "}
+                                      <span className="text-stone-600">{item.restore.relative || item.restore.absolute}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              );
+                            }
                             const restore = formatRestoreAt(
                               account.restore_at ?? account.upload_restore_at ?? account.upload_limited_until,
                             );

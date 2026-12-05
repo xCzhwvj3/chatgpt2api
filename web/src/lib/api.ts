@@ -22,6 +22,9 @@ export type Account = {
   source_type?: string | null;
   status: AccountStatus;
   quota: number;
+  text_available?: boolean;
+  text_limited_until?: string | null;
+  image_limited_until?: string | null;
   upload_quota?: number | null;
   upload_restore_at?: string | null;
   upload_limited_until?: string | null;

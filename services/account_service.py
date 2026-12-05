@@ -28,7 +28,9 @@ class AccountService:
     _INVALID_CONFIRM_SECONDS = 30
     _ACCESS_TOKEN_REFRESH_SKEW_SECONDS = 24 * 60 * 60
     _REFRESH_TOKEN_KEEPALIVE_SECONDS = 3 * 24 * 60 * 60
+    _TEXT_LIMIT_COOLDOWN_HOURS = 24
     _UPLOAD_LIMIT_COOLDOWN_HOURS = 24
+    _IMAGE_LIMIT_COOLDOWN_HOURS = 24
     _REFRESH_TOKEN_KEEPALIVE_ERROR_BACKOFF_SECONDS = 6 * 60 * 60
     _REFRESH_TOKEN_KEEPALIVE_BATCH_SIZE = 3
     _TOKEN_REFRESH_ERROR_BACKOFF_SECONDS = 5 * 60
@@ -300,28 +302,81 @@ class AccountService:
         remaining: int,
         reset_after: str | None = None,
     ) -> list[dict]:
+        return AccountService._sync_feature_limit_in_progress(
+            limits_progress,
+            "file_upload",
+            remaining,
+            reset_after,
+        )
+
+    @staticmethod
+    def _sync_feature_limit_in_progress(
+        limits_progress: Any,
+        feature_name: str,
+        remaining: int,
+        reset_after: str | None = None,
+    ) -> list[dict]:
         items = [dict(item) if isinstance(item, dict) else item for item in (limits_progress if isinstance(limits_progress, list) else [])]
         for item in items:
-            if isinstance(item, dict) and item.get("feature_name") == "file_upload":
+            if isinstance(item, dict) and item.get("feature_name") == feature_name:
                 item["remaining"] = max(0, int(remaining))
                 if reset_after:
                     item["reset_after"] = reset_after
                 return items
-        entry: dict[str, Any] = {"feature_name": "file_upload", "remaining": max(0, int(remaining))}
+        entry: dict[str, Any] = {"feature_name": feature_name, "remaining": max(0, int(remaining))}
         if reset_after:
             entry["reset_after"] = reset_after
         items.append(entry)
         return items
 
     @classmethod
-    def _is_upload_cooldown_active(cls, account: dict, now: datetime | None = None) -> bool:
-        if not isinstance(account, dict):
-            return False
-        until = cls._parse_time(account.get("upload_limited_until"))
+    def _is_cooldown_active(cls, until_value: Any, now: datetime | None = None) -> bool:
+        until = cls._parse_time(until_value)
         if until is None:
             return False
         current_now = now or datetime.now(timezone.utc)
         return until > current_now
+
+    @classmethod
+    def _is_text_cooldown_active(cls, account: dict, now: datetime | None = None) -> bool:
+        if not isinstance(account, dict):
+            return False
+        return cls._is_cooldown_active(account.get("text_limited_until"), now)
+
+    @classmethod
+    def _is_upload_cooldown_active(cls, account: dict, now: datetime | None = None) -> bool:
+        if not isinstance(account, dict):
+            return False
+        return cls._is_cooldown_active(account.get("upload_limited_until"), now)
+
+    @classmethod
+    def _is_image_cooldown_active(cls, account: dict, now: datetime | None = None) -> bool:
+        if not isinstance(account, dict):
+            return False
+        return cls._is_cooldown_active(account.get("image_limited_until"), now)
+
+    @classmethod
+    def _is_text_available(cls, account: dict, now: datetime | None = None) -> bool:
+        if not isinstance(account, dict):
+            return False
+        if cls._is_text_cooldown_active(account, now):
+            return False
+        # 文本冷却到期后自动恢复可用，无需等待巡检
+        if account.get("text_limited_until"):
+            return True
+        raw = account.get("text_available")
+        return True if raw is None else bool(raw)
+
+    @classmethod
+    def _effective_image_quota(cls, account: dict, now: datetime | None = None) -> int:
+        if not isinstance(account, dict):
+            return 0
+        if cls._is_image_cooldown_active(account, now):
+            return 0
+        try:
+            return max(0, int(account.get("quota") or 0))
+        except (TypeError, ValueError):
+            return 0
 
     @classmethod
     def _effective_upload_quota(cls, account: dict, now: datetime | None = None) -> int | None:
@@ -339,19 +394,39 @@ class AccountService:
             return None
 
     @classmethod
-    def _has_enough_upload_quota(cls, account: dict, required_upload_quota: int = 0) -> bool:
+    def _has_enough_upload_quota(
+        cls,
+        account: dict,
+        required_upload_quota: int = 0,
+        now: datetime | None = None,
+    ) -> bool:
         if required_upload_quota <= 0:
             return True
         if not isinstance(account, dict):
             return False
-        if account.get("status") in {"禁用", "限流", "异常"}:
+        if account.get("status") in {"禁用", "异常"}:
             return False
-        if cls._is_upload_cooldown_active(account):
+        if cls._is_upload_cooldown_active(account, now):
             return False
-        quota = cls._effective_upload_quota(account)
+        quota = cls._effective_upload_quota(account, now)
         if quota is None:
             return True
         return quota >= required_upload_quota
+
+    @classmethod
+    def _is_text_account_available(
+        cls,
+        account: dict,
+        required_upload_quota: int = 0,
+        now: datetime | None = None,
+    ) -> bool:
+        if not isinstance(account, dict):
+            return False
+        if account.get("status") in {"禁用", "异常"}:
+            return False
+        if not cls._is_text_available(account, now):
+            return False
+        return cls._has_enough_upload_quota(account, required_upload_quota, now)
 
     @classmethod
     def _upload_quota_sort_key(cls, account: dict) -> tuple[int, int, str]:
@@ -363,14 +438,33 @@ class AccountService:
         return (0, quota, last_used)
 
     @classmethod
-    def _is_image_account_available(cls, account: dict, required_upload_quota: int = 0) -> bool:
+    def _is_image_account_available(
+        cls,
+        account: dict,
+        required_upload_quota: int = 0,
+        now: datetime | None = None,
+    ) -> bool:
         if not isinstance(account, dict):
             return False
-        if account.get("status") in {"禁用", "限流", "异常"}:
+        if account.get("status") in {"禁用", "异常"}:
             return False
-        if int(account.get("quota") or 0) <= 0:
+        if cls._effective_image_quota(account, now) <= 0:
             return False
-        return cls._has_enough_upload_quota(account, required_upload_quota)
+        return cls._has_enough_upload_quota(account, required_upload_quota, now)
+
+    @classmethod
+    def _derive_status(cls, account: dict, now: datetime | None = None) -> str:
+        """按三维度综合计算账号状态：仅当文本、上传、生图全部不可用时标记为限流。"""
+        current_status = str(account.get("status") or "正常")
+        if current_status in {"禁用", "异常"}:
+            return current_status
+        text_ok = cls._is_text_available(account, now)
+        image_ok = cls._effective_image_quota(account, now) > 0
+        upload_quota = cls._effective_upload_quota(account, now)
+        upload_ok = upload_quota is None or upload_quota > 0
+        if not text_ok and not image_ok and not upload_ok:
+            return "限流"
+        return "正常"
 
     @classmethod
     def _account_matches_plan_type(cls, account: dict, plan_type: str | None = None) -> bool:
@@ -474,6 +568,16 @@ class AccountService:
                 normalized["upload_quota"] = extracted_upload_quota
         normalized["upload_restore_at"] = normalized.get("upload_restore_at") or extracted_upload_restore_at or None
         normalized["upload_limited_until"] = normalized.get("upload_limited_until") or None
+        raw_text_until = normalized.get("text_limited_until") or None
+        if raw_text_until and self._is_cooldown_active(raw_text_until):
+            normalized["text_available"] = False
+            normalized["text_limited_until"] = raw_text_until
+        else:
+            normalized["text_limited_until"] = None
+            raw_text_available = normalized.get("text_available")
+            normalized["text_available"] = True if raw_text_available is None or raw_text_until else bool(raw_text_available)
+        raw_image_until = normalized.get("image_limited_until") or None
+        normalized["image_limited_until"] = raw_image_until if (raw_image_until and self._is_cooldown_active(raw_image_until)) else None
         normalized["default_model_slug"] = normalized.get("default_model_slug") or None
         normalized["restore_at"] = normalized.get("restore_at") or None
         normalized["success"] = int(normalized.get("success") or 0)
@@ -1393,12 +1497,13 @@ class AccountService:
             required_upload_quota: int = 0,
     ) -> str:
         excluded = set(excluded_tokens or set())
+        now = datetime.now(timezone.utc)
         with self._lock:
             if required_upload_quota > 0:
                 candidate_accounts = [
                     account
                     for account in self._accounts.values()
-                    if self._has_enough_upload_quota(account, required_upload_quota)
+                    if self._is_text_account_available(account, required_upload_quota, now)
                        and (token := account.get("access_token") or "")
                        and token not in excluded
                 ]
@@ -1410,7 +1515,7 @@ class AccountService:
                 candidates = [
                     token
                     for account in self._accounts.values()
-                    if account.get("status") not in {"禁用", "异常"}
+                    if self._is_text_account_available(account, 0, now)
                        and (token := account.get("access_token") or "")
                        and token not in excluded
                 ]
@@ -1490,21 +1595,37 @@ class AccountService:
         image_inflight 为内存态并发计数(账号正在生成、尚未结束的图片数)。号池空闲时
         若某账号该值持续 > 0，说明其并发槽位泄漏、已被静默排除出调度，可借此在 UI 上诊断。
         """
+        now = datetime.now(timezone.utc)
         with self._lock:
             result = []
             for item in self._accounts.values():
                 account = dict(item)
                 token = account.get("access_token") or ""
                 account["image_inflight"] = int(self._image_inflight.get(token, 0))
+                # 实时反映冷却到期后的三维度可用状态
+                account["text_available"] = self._is_text_available(account, now)
+                if not self._is_text_cooldown_active(account, now):
+                    account["text_limited_until"] = None
+                if not self._is_upload_cooldown_active(account, now):
+                    account["upload_limited_until"] = None
+                if not self._is_image_cooldown_active(account, now):
+                    account["image_limited_until"] = None
                 result.append(account)
             return result
 
     def list_limited_tokens(self) -> list[str]:
+        now = datetime.now(timezone.utc)
         with self._lock:
             return [
                 token
                 for item in self._accounts.values()
-                if item.get("status") == "限流"
+                if item.get("status") not in {"禁用", "异常"}
+                   and (
+                       item.get("status") == "限流"
+                       or self._effective_image_quota(item, now) <= 0
+                       or self._effective_upload_quota(item, now) == 0
+                       or not self._is_text_available(item, now)
+                   )
                    and (token := item.get("access_token") or "")
             ]
 
@@ -1769,7 +1890,7 @@ class AccountService:
         return True
 
     def consume_upload_quota(self, access_token: str, count: int) -> dict | None:
-        """扣减账号文件上传额度；耗尽时自动标记为限流账号。"""
+        """扣减账号文件上传额度；仅影响上传维度，不阻塞文本和生图。"""
         if not access_token or count <= 0:
             return None
         removed_rate_limited = False
@@ -1791,12 +1912,12 @@ class AccountService:
                 next_item.get("upload_restore_at"),
             )
             if next_quota == 0:
-                next_item["status"] = "限流"
                 fallback_until = (datetime.now(timezone.utc) + timedelta(hours=self._UPLOAD_LIMIT_COOLDOWN_HOURS)).isoformat()
                 restore_target = next_item.get("upload_restore_at") or fallback_until
                 next_item["upload_restore_at"] = restore_target
                 if not next_item.get("restore_at") or restore_target > str(next_item.get("restore_at")):
                     next_item["restore_at"] = restore_target
+            next_item["status"] = self._derive_status(next_item)
             account = self._normalize_account(next_item)
             if account is None:
                 return None
@@ -1827,7 +1948,7 @@ class AccountService:
         reason: str = "",
         cooldown_hours: int | None = None,
     ) -> dict | None:
-        """账号触发上游文件上传限额异常时，标记为限流并静置 1 天。"""
+        """账号触发上游文件上传限额异常时，仅将上传额度置 0 并冷却 24 小时。"""
         if not access_token:
             return None
         hours = max(1, int(cooldown_hours if cooldown_hours is not None else self._UPLOAD_LIMIT_COOLDOWN_HOURS))
@@ -1841,7 +1962,6 @@ class AccountService:
             if current is None:
                 return None
             next_item = dict(current)
-            next_item["status"] = "限流"
             next_item["upload_quota"] = 0
             next_item["upload_limited_until"] = until_iso
             next_item["upload_restore_at"] = until_iso
@@ -1852,6 +1972,7 @@ class AccountService:
                 0,
                 until_iso,
             )
+            next_item["status"] = self._derive_status(next_item)
             account = self._normalize_account(next_item)
             if account is None:
                 return None
@@ -1886,6 +2007,140 @@ class AccountService:
                     "token": anonymize_token(access_token),
                     "email": account_email,
                     "restore_at": until_iso,
+                    "reason": reason[:200],
+                },
+            )
+        return result_account
+
+    def mark_text_rate_limited(
+        self,
+        access_token: str,
+        reason: str = "",
+        cooldown_hours: int | None = None,
+    ) -> dict | None:
+        """账号触发文本对话 429 时，将文本对话置为不可用并独立冷却 24 小时。"""
+        if not access_token:
+            return None
+        hours = max(1, int(cooldown_hours if cooldown_hours is not None else self._TEXT_LIMIT_COOLDOWN_HOURS))
+        until_iso = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
+        removed_rate_limited = False
+        account_email = None
+        result_account: dict | None = None
+        with self._lock:
+            access_token = self._resolve_access_token_locked(access_token)
+            current = self._accounts.get(access_token)
+            if current is None:
+                return None
+            next_item = dict(current)
+            next_item["text_available"] = False
+            next_item["text_limited_until"] = until_iso
+            next_item["status"] = self._derive_status(next_item)
+            account = self._normalize_account(next_item)
+            if account is None:
+                return None
+            account_email = account.get("email")
+            if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts:
+                self._accounts.pop(access_token, None)
+                self._image_inflight.pop(access_token, None)
+                self._image_cooldown_until.pop(access_token, None)
+                self._image_consecutive_fails.pop(access_token, None)
+                self._last_text_used_flush.pop(access_token, None)
+                self._token_refresh_locks.pop(access_token, None)
+                self._check_account_alert_locked()
+                removed_rate_limited = True
+            else:
+                self._accounts[access_token] = account
+                self._check_account_alert_locked()
+                result_account = dict(account)
+        if removed_rate_limited:
+            self._persist_delete_tokens([access_token])
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "文本对话限流自动移除账号",
+                {"token": anonymize_token(access_token), "email": account_email, "reason": reason[:200]},
+            )
+            return None
+        if result_account is not None:
+            self._persist_upsert_tokens([access_token])
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                f"账号触发文本对话 429，静置 {hours} 小时",
+                {
+                    "token": anonymize_token(access_token),
+                    "email": account_email,
+                    "text_limited_until": until_iso,
+                    "reason": reason[:200],
+                },
+            )
+        return result_account
+
+    def mark_image_rate_limited(
+        self,
+        access_token: str,
+        reason: str = "",
+        cooldown_hours: int | None = None,
+    ) -> dict | None:
+        """账号触发非并发生图 429 时，仅将生图额度置 0 并独立冷却 24 小时。"""
+        if not access_token:
+            return None
+        hours = max(1, int(cooldown_hours if cooldown_hours is not None else self._IMAGE_LIMIT_COOLDOWN_HOURS))
+        until_iso = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
+        removed_rate_limited = False
+        account_email = None
+        result_account: dict | None = None
+        with self._image_slot_condition:
+            access_token = self._resolve_access_token_locked(access_token)
+            current = self._accounts.get(access_token)
+            if current is None:
+                return None
+            next_item = dict(current)
+            next_item["quota"] = 0
+            next_item["image_limited_until"] = until_iso
+            if not next_item.get("restore_at") or until_iso > str(next_item.get("restore_at")):
+                next_item["restore_at"] = until_iso
+            next_item["limits_progress"] = self._sync_feature_limit_in_progress(
+                next_item.get("limits_progress"),
+                "image_gen",
+                0,
+                until_iso,
+            )
+            next_item["status"] = self._derive_status(next_item)
+            account = self._normalize_account(next_item)
+            if account is None:
+                return None
+            account_email = account.get("email")
+            if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts:
+                self._accounts.pop(access_token, None)
+                self._image_inflight.pop(access_token, None)
+                self._image_cooldown_until.pop(access_token, None)
+                self._image_consecutive_fails.pop(access_token, None)
+                self._last_text_used_flush.pop(access_token, None)
+                self._token_refresh_locks.pop(access_token, None)
+                self._check_account_alert_locked()
+                self._image_slot_condition.notify_all()
+                removed_rate_limited = True
+            else:
+                self._accounts[access_token] = account
+                self._check_account_alert_locked()
+                self._image_slot_condition.notify_all()
+                result_account = dict(account)
+        if removed_rate_limited:
+            self._persist_delete_tokens([access_token])
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "生图限流自动移除账号",
+                {"token": anonymize_token(access_token), "email": account_email, "reason": reason[:200]},
+            )
+            return None
+        if result_account is not None:
+            self._persist_upsert_tokens([access_token])
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                f"账号触发生图限流，静置 {hours} 小时",
+                {
+                    "token": anonymize_token(access_token),
+                    "email": account_email,
+                    "image_limited_until": until_iso,
                     "reason": reason[:200],
                 },
             )
@@ -1953,18 +2208,13 @@ class AccountService:
                             next_item.get("upload_restore_at"),
                         )
                         upload_exhausted = next_upload == 0
-                if next_item["quota"] == 0 or upload_exhausted or self._is_upload_cooldown_active(next_item):
-                    next_item["status"] = "限流"
-                    if upload_exhausted:
-                        fallback_until = (datetime.now(timezone.utc) + timedelta(hours=self._UPLOAD_LIMIT_COOLDOWN_HOURS)).isoformat()
-                        restore_target = next_item.get("upload_restore_at") or fallback_until
-                        next_item["upload_restore_at"] = restore_target
-                        if not next_item.get("restore_at") or restore_target > str(next_item.get("restore_at")):
-                            next_item["restore_at"] = restore_target
-                    else:
-                        next_item["restore_at"] = next_item.get("restore_at") or None
-                elif next_item.get("status") == "限流":
-                    next_item["status"] = "正常"
+                if upload_exhausted:
+                    fallback_until = (datetime.now(timezone.utc) + timedelta(hours=self._UPLOAD_LIMIT_COOLDOWN_HOURS)).isoformat()
+                    restore_target = next_item.get("upload_restore_at") or fallback_until
+                    next_item["upload_restore_at"] = restore_target
+                    if not next_item.get("restore_at") or restore_target > str(next_item.get("restore_at")):
+                        next_item["restore_at"] = restore_target
+                next_item["status"] = self._derive_status(next_item)
             else:
                 next_item["fail"] = int(next_item.get("fail") or 0) + 1
             account = self._normalize_account(next_item)
@@ -2044,9 +2294,15 @@ class AccountService:
         result["last_refresh_error"] = None
         result["last_refresh_error_at"] = None
         existing = self.get_account(active_token)
-        if existing and self._is_upload_cooldown_active(existing):
+        now = datetime.now(timezone.utc)
+        if existing and self._is_text_cooldown_active(existing, now):
+            result["text_available"] = False
+            result["text_limited_until"] = str(existing.get("text_limited_until") or "")
+        else:
+            result["text_available"] = True
+            result["text_limited_until"] = None
+        if existing and self._is_upload_cooldown_active(existing, now):
             until_iso = str(existing.get("upload_limited_until") or "")
-            result["status"] = "限流"
             result["upload_quota"] = 0
             result["upload_limited_until"] = until_iso
             result["upload_restore_at"] = until_iso
@@ -2059,6 +2315,21 @@ class AccountService:
             )
         else:
             result["upload_limited_until"] = None
+        if existing and self._is_image_cooldown_active(existing, now):
+            until_iso = str(existing.get("image_limited_until") or "")
+            result["quota"] = 0
+            result["image_limited_until"] = until_iso
+            if not result.get("restore_at") or until_iso > str(result.get("restore_at")):
+                result["restore_at"] = until_iso
+            result["limits_progress"] = self._sync_feature_limit_in_progress(
+                result.get("limits_progress"),
+                "image_gen",
+                0,
+                until_iso,
+            )
+        else:
+            result["image_limited_until"] = None
+        result["status"] = self._derive_status(result, now)
         return self.update_account(
             active_token,
             result,

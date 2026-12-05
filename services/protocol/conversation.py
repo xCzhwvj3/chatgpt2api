@@ -27,6 +27,7 @@ from utils.helper import (
     is_codex_image_model,
     is_supported_image_model,
     is_upload_limit_error,
+    is_upstream_429_error,
     split_image_model,
     supported_image_models,
     UpstreamHTTPError,
@@ -37,7 +38,8 @@ from utils.log import logger
 from utils.ui_markup import strip_ui_markup
 
 
-TEXT_UPLOAD_LIMIT_MAX_RETRIES = 2
+TEXT_RATE_LIMIT_MAX_RETRIES = 2  # 首次 + 最多 2 次换号重试 = 总共最多尝试 3 次
+TEXT_UPLOAD_LIMIT_MAX_RETRIES = TEXT_RATE_LIMIT_MAX_RETRIES
 TEXT_FORBIDDEN_MAX_RETRIES = 2
 
 
@@ -1094,7 +1096,7 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
         backend.close()
         can_reuse_initial = False
     emitted = False
-    upload_limit_retries = 0
+    rate_limit_retries = 0
     forbidden_retries = 0
     started_at = time.monotonic()
     last_delta_at = 0.0
@@ -1145,8 +1147,8 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
             except Exception as exc:
                 if token and not emitted and is_upload_limit_error(exc):
                     account_service.mark_upload_rate_limited(token, reason=str(exc))
-                    upload_limit_retries += 1
-                    if upload_limit_retries <= TEXT_UPLOAD_LIMIT_MAX_RETRIES:
+                    rate_limit_retries += 1
+                    if rate_limit_retries <= TEXT_RATE_LIMIT_MAX_RETRIES:
                         next_token = (
                             account_service.get_text_access_token(attempted_tokens, required_upload_quota=upload_count)
                             if upload_count > 0
@@ -1155,7 +1157,24 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
                         if next_token:
                             logger.warning({
                                 "event": "text_upload_limit_account_retry",
-                                "attempt": upload_limit_retries,
+                                "attempt": rate_limit_retries + 1,
+                            })
+                            token = next_token
+                            continue
+                    raise
+                if token and not emitted and is_upstream_429_error(exc):
+                    account_service.mark_text_rate_limited(token, reason=str(exc))
+                    rate_limit_retries += 1
+                    if rate_limit_retries <= TEXT_RATE_LIMIT_MAX_RETRIES:
+                        next_token = (
+                            account_service.get_text_access_token(attempted_tokens, required_upload_quota=upload_count)
+                            if upload_count > 0
+                            else account_service.get_text_access_token(attempted_tokens)
+                        )
+                        if next_token:
+                            logger.warning({
+                                "event": "text_rate_limit_account_retry",
+                                "attempt": rate_limit_retries + 1,
                             })
                             token = next_token
                             continue
@@ -1852,8 +1871,8 @@ def _generate_single_image(
     MAX_POLL_TIMEOUT_RETRIES = 4
     # 文件服务并发限流最大重试次数（换账号重试）
     MAX_CONCURRENCY_RETRIES = 3
-    # 文件上传配额耗尽最大换号次数（不原地等待）
-    MAX_UPLOAD_LIMIT_RETRIES = 3
+    # 生图/上传配额限流最大换号次数（首次 + 最多 2 次换号 = 总共最多尝试 3 次）
+    MAX_RATE_LIMIT_RETRIES = 2
     # 上游 403 风控错误最大重试次数（不拉黑账号）
     MAX_FORBIDDEN_RETRIES = 2
 
@@ -1862,7 +1881,7 @@ def _generate_single_image(
     conn_timeout_retry_count = 0
     poll_timeout_retry_count = 0
     concurrency_retry_count = 0
-    upload_limit_retry_count = 0
+    rate_limit_retry_count = 0
     forbidden_retry_count = 0
     account_email = ""
     total_timeout_secs = float(config.image_poll_timeout_secs)
@@ -2067,19 +2086,23 @@ def _generate_single_image(
             raise
         except Exception as exc:
             upload_limited = is_upload_limit_error(exc)
+            concurrency_limited = not upload_limited and is_image_concurrency_error(exc)
+            image_rate_limited = not upload_limited and not concurrency_limited and is_upstream_429_error(exc)
             forbidden_403 = is_upstream_403_error(exc)
             cooldown_secs = float(config.image_timeout_retry_secs) if (
                 isinstance(exc, ImageStreamHardTimeoutError)
-                or (not upload_limited and is_image_concurrency_error(exc))
+                or concurrency_limited
             ) else 0.0
             account_service.mark_image_result(
                 token,
                 False,
                 cooldown_secs=cooldown_secs,
-                penalize=not forbidden_403,
+                penalize=not forbidden_403 and not upload_limited and not image_rate_limited,
             )
             if upload_limited:
                 account_service.mark_upload_rate_limited(token, reason=str(exc))
+            elif image_rate_limited:
+                account_service.mark_image_rate_limited(token, reason=str(exc))
             last_error = str(exc)
             logger.warning({
                 "event": "image_stream_fail",
@@ -2098,16 +2121,36 @@ def _generate_single_image(
                     account_email=account_email,
                 )
                 last_retryable_exc = upload_limit_exc
-                upload_limit_retry_count += 1
-                if upload_limit_retry_count <= MAX_UPLOAD_LIMIT_RETRIES and request_deadline > time.monotonic():
+                rate_limit_retry_count += 1
+                if rate_limit_retry_count <= MAX_RATE_LIMIT_RETRIES and request_deadline > time.monotonic():
                     logger.warning({
                         "event": "image_upload_limit_account_retry",
                         "account_email": account_email,
-                        "retry_count": upload_limit_retry_count,
+                        "retry_count": rate_limit_retry_count,
                         "index": index,
                     })
                     continue
                 raise upload_limit_exc from exc
+            if not emitted_for_token and image_rate_limited:
+                failed_tokens.add(token)
+                image_limit_exc = ImageGenerationError(
+                    last_error or "image generation rate limit exceeded",
+                    status_code=429,
+                    error_type="rate_limit_error",
+                    code="rate_limit_exceeded",
+                    account_email=account_email,
+                )
+                last_retryable_exc = image_limit_exc
+                rate_limit_retry_count += 1
+                if rate_limit_retry_count <= MAX_RATE_LIMIT_RETRIES and request_deadline > time.monotonic():
+                    logger.warning({
+                        "event": "image_rate_limit_account_retry",
+                        "account_email": account_email,
+                        "retry_count": rate_limit_retry_count,
+                        "index": index,
+                    })
+                    continue
+                raise image_limit_exc from exc
             if not emitted_for_token and isinstance(exc, ImageStreamHardTimeoutError):
                 failed_tokens.add(token)
                 last_retryable_exc = exc
@@ -2122,7 +2165,7 @@ def _generate_single_image(
                         "error": last_error[:200],
                     })
                     continue
-            if not emitted_for_token and is_image_concurrency_error(exc):
+            if not emitted_for_token and concurrency_limited:
                 failed_tokens.add(token)
                 last_retryable_exc = exc
                 concurrency_retry_count += 1

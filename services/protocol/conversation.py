@@ -1032,9 +1032,11 @@ def conversation_events(
     size: str | None = None,
     quality: str = "auto",
     thinking_effort: str = "",
+    is_image: bool = False,
 ) -> Iterator[dict[str, Any]]:
     normalized = normalize_messages(messages or ([{"role": "user", "content": prompt}] if prompt else []))
-    image_model = is_supported_image_model(model)
+    # 按调用链路显式区分生图与文本对话，避免 gpt-6 等同时在生图列表中的模型被误拼生图提示词
+    image_model = is_image
     history_text = "" if image_model else assistant_history_text(normalized)
     history_messages = [] if image_model else assistant_history_messages(normalized)
     final_prompt = prompt_with_global_system(build_image_prompt(prompt, size, quality)) if image_model else prompt
@@ -1128,6 +1130,7 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
                     model=request.model,
                     prompt=request.prompt,
                     thinking_effort=request.thinking_effort,
+                    is_image=False,
                 ):
                     if event.get("type") != "conversation.delta":
                         continue
@@ -1314,6 +1317,7 @@ def stream_image_outputs(
                 images=request.images or [],
                 size=request.size,
                 quality=request.quality,
+                is_image=True,
         ):
             last = event
             if event.get("type") == "conversation.delta":

@@ -58,6 +58,7 @@ def _editable_access_token(required_upload_quota: int = 0) -> str:
         item for item in account_service.list_accounts()
         if _clean(item.get("access_token"))
            and item.get("status") not in {"禁用", "异常"}
+           and not item.get("needs_relogin")
            and account_service._account_matches_any_plan_type(item, EDITABLE_FILE_PLAN_TYPES)
            and (required_upload_quota <= 0 or account_service._has_enough_upload_quota(item, required_upload_quota))
     ]

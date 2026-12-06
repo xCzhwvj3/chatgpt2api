@@ -351,7 +351,10 @@ def create_router() -> APIRouter:
         account = account_service.update_account(access_token, updates)
         if account is None:
             raise HTTPException(status_code=404, detail={"error": "account not found"})
-        return {"item": account, "items": account_service.list_accounts()}
+        return {
+            "item": account_service.sanitize_public_account(account),
+            "items": account_service.list_accounts(),
+        }
 
     @router.post("/api/accounts/oauth/start")
     async def start_oauth_login(

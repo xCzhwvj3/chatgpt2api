@@ -15,6 +15,7 @@ DATA_DIR = BASE_DIR / "data"
 CONFIG_FILE = BASE_DIR / "config.json"
 VERSION_FILE = BASE_DIR / "VERSION"
 BACKUP_STATE_FILE = DATA_DIR / "backup_state.json"
+DEFAULT_REFRESH_ACCOUNT_INTERVAL_MINUTE = 30
 
 DEFAULT_BACKUP_INCLUDE = {
     "config": True,
@@ -401,9 +402,12 @@ def _load_settings() -> LoadedSettings:
         )
 
     try:
-        refresh_interval = int(raw_config.get("refresh_account_interval_minute", 5))
+        refresh_interval = max(
+            1,
+            int(raw_config.get("refresh_account_interval_minute", DEFAULT_REFRESH_ACCOUNT_INTERVAL_MINUTE)),
+        )
     except (TypeError, ValueError):
-        refresh_interval = 5
+        refresh_interval = DEFAULT_REFRESH_ACCOUNT_INTERVAL_MINUTE
 
     return LoadedSettings(
         auth_key=auth_key,
@@ -444,9 +448,12 @@ class ConfigStore:
     @property
     def refresh_account_interval_minute(self) -> int:
         try:
-            return int(self.data.get("refresh_account_interval_minute", 5))
+            return max(
+                1,
+                int(self.data.get("refresh_account_interval_minute", DEFAULT_REFRESH_ACCOUNT_INTERVAL_MINUTE)),
+            )
         except (TypeError, ValueError):
-            return 5
+            return DEFAULT_REFRESH_ACCOUNT_INTERVAL_MINUTE
 
     @property
     def image_retention_days(self) -> int:

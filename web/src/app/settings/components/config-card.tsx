@@ -128,7 +128,7 @@ export function ConfigCard() {
               placeholder="分钟"
               className="h-10 rounded-xl border-stone-200 bg-white"
             />
-            <p className="text-xs text-stone-500">单位分钟，控制账号自动刷新频率。</p>
+            <p className="text-xs text-stone-500">单位分钟，控制限流待恢复账号检查与临期 token 刷新周期（建议 ≥ 30，正常号按需遇 401 刷新，保存后下一轮生效）。</p>
           </div>
           <div className="space-y-2">
             <label className="text-sm text-stone-700">全局代理</label>
@@ -330,7 +330,7 @@ export function ConfigCard() {
                 />
                 刷新后自动尝试移除异常状态
               </label>
-              <p className="text-xs text-stone-500">开启后刷新时自动尝试密码登录恢复账号。</p>
+              <p className="text-xs text-stone-500">开启后刷新发现异常账号时，自动排队执行标准 OAuth 重登恢复（限低并发与 429 冷却，单出口场景请谨慎开启）。</p>
             </div>
             <div className="flex-1" aria-hidden="true" />
           </div>

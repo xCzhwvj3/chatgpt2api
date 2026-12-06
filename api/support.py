@@ -80,26 +80,47 @@ def sanitize_sub2api_servers(servers: list[dict]) -> list[dict]:
 
 
 def start_limited_account_watcher(stop_event: Event) -> Thread:
-    interval_seconds = config.refresh_account_interval_minute * 60
-
     def worker() -> None:
         while not stop_event.is_set():
             try:
-                limited_tokens = account_service.list_limited_tokens()
-                normal_tokens = account_service.list_normal_tokens()
-                expiring_tokens = account_service.list_expiring_access_tokens()
+                # 仅巡检已到恢复窗口的限流号与临期/保活 token，不再对全量正常号周期性探活 /backend-api/me
+                limited_tokens = account_service.list_limited_tokens(
+                    due_only=True,
+                    limit=account_service._WATCHER_LIMITED_BATCH_SIZE,
+                )
+                expiring_tokens = account_service.list_expiring_access_tokens(
+                    limit=account_service._WATCHER_EXPIRING_TOKEN_BATCH_SIZE,
+                )
                 keepalive_tokens = account_service.list_refresh_token_keepalive_tokens()
-                tokens = list(dict.fromkeys([*limited_tokens, *normal_tokens, *expiring_tokens]))
-                expiring_token_set = set(expiring_tokens)
-                keepalive_tokens = [token for token in keepalive_tokens if token not in expiring_token_set]
-                if tokens:
+
+                limited_token_set = set(limited_tokens)
+                expiring_only_tokens = [
+                    token for token in expiring_tokens if token not in limited_token_set
+                ]
+                handled_token_set = limited_token_set | set(expiring_only_tokens)
+                keepalive_tokens = [
+                    token for token in keepalive_tokens if token not in handled_token_set
+                ]
+
+                if limited_tokens:
                     print(
                         "[account-watcher] checking "
-                        f"{len(limited_tokens)} limited accounts, "
-                        f"{len(normal_tokens)} normal accounts, "
-                        f"{len(expiring_tokens)} expiring access tokens"
+                        f"{len(limited_tokens)} due limited accounts "
+                        f"(max_workers={account_service._WATCHER_REFRESH_MAX_CONCURRENCY})"
                     )
-                    account_service.refresh_accounts(tokens)
+                    account_service.refresh_accounts(
+                        limited_tokens,
+                        max_workers=account_service._WATCHER_REFRESH_MAX_CONCURRENCY,
+                    )
+                    account_service.mark_watcher_limited_probed(limited_tokens)
+                if expiring_only_tokens:
+                    print(
+                        "[account-watcher] refreshing "
+                        f"{len(expiring_only_tokens)} expiring access tokens"
+                    )
+                    result = account_service.refresh_expiring_access_tokens(expiring_only_tokens)
+                    if result.get("errors"):
+                        print(f"[account-watcher] expiring refresh errors: {result['errors']}")
                 if keepalive_tokens:
                     print(f"[account-watcher] keepalive {len(keepalive_tokens)} refresh tokens")
                     result = account_service.keepalive_refresh_tokens(keepalive_tokens)
@@ -107,9 +128,29 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
                         print(f"[account-watcher] keepalive errors: {result['errors']}")
             except Exception as exc:
                 print(f"[account-watcher] fail {exc}")
+            # 每轮动态读取巡检间隔，后台改配置后下一轮自动生效
+            interval_seconds = max(1, int(config.refresh_account_interval_minute)) * 60
             stop_event.wait(interval_seconds)
 
     thread = Thread(target=worker, name="account-watcher", daemon=True)
+    thread.start()
+    return thread
+
+
+def start_account_relogin_worker(stop_event: Event) -> Thread:
+    """独立后台重登任务：异步消费被 401 标记为 needs_relogin 的账号，与前台请求解耦。"""
+    def worker() -> None:
+        while not stop_event.is_set():
+            try:
+                processed = account_service.process_pending_relogin_accounts(stop_event=stop_event)
+                if processed > 0:
+                    continue
+            except Exception as exc:
+                print(f"[account-relogin] fail {exc}")
+            # 新 401 账号入队时立刻唤醒；无新任务时最多每 30 秒检查一次退避到期账号
+            account_service.wait_for_relogin_wakeup(stop_event, timeout=30.0)
+
+    thread = Thread(target=worker, name="account-relogin-worker", daemon=True)
     thread.start()
     return thread
 

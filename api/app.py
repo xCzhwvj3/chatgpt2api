@@ -12,7 +12,12 @@ from fastapi.responses import FileResponse
 
 from api import accounts, ai, image_tasks, system
 from api.errors import install_exception_handlers
-from api.support import resolve_web_asset, start_limited_account_watcher
+from api.support import (
+    resolve_web_asset,
+    start_account_relogin_worker,
+    start_limited_account_watcher,
+)
+from services.account_service import account_service
 from services.backup_service import backup_service
 from services.config import config
 from services.image_service import start_image_cleanup_scheduler
@@ -29,6 +34,7 @@ def create_app() -> FastAPI:
         to_thread.current_default_thread_limiter().total_tokens = max(40, target_tokens)
         stop_event = Event()
         thread = start_limited_account_watcher(stop_event)
+        relogin_thread = start_account_relogin_worker(stop_event)
         cleanup_thread = start_image_cleanup_scheduler(stop_event)
         backup_service.start()
         await run_in_threadpool(config.cleanup_old_images)
@@ -36,7 +42,9 @@ def create_app() -> FastAPI:
             yield
         finally:
             stop_event.set()
+            account_service.signal_relogin_worker()
             thread.join(timeout=1)
+            relogin_thread.join(timeout=1)
             cleanup_thread.join(timeout=1)
             backup_service.stop()
 

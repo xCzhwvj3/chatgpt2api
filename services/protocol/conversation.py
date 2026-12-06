@@ -41,6 +41,7 @@ from utils.ui_markup import strip_ui_markup
 TEXT_RATE_LIMIT_MAX_RETRIES = 2  # 首次 + 最多 2 次换号重试 = 总共最多尝试 3 次
 TEXT_UPLOAD_LIMIT_MAX_RETRIES = TEXT_RATE_LIMIT_MAX_RETRIES
 TEXT_FORBIDDEN_MAX_RETRIES = 2
+TEXT_INVALID_TOKEN_MAX_RETRIES = 3  # 401 立刻换号重试上限，避免批量掉会话时单请求无限级联重试
 
 
 class ImageGenerationError(Exception):
@@ -1100,6 +1101,7 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
     emitted = False
     rate_limit_retries = 0
     forbidden_retries = 0
+    invalid_token_retries = 0
     started_at = time.monotonic()
     last_delta_at = 0.0
     delta_count = 0
@@ -1197,14 +1199,23 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
                         _sleep_until_deadline(request_deadline, wait_secs)
                         continue
                 if token and not emitted and is_token_invalid_error(error_message):
-                    refreshed_token = account_service.refresh_access_token(token, force=True, event="text_stream")
-                    if refreshed_token and refreshed_token != token and refreshed_token not in attempted_tokens:
-                        token = refreshed_token
-                    else:
-                        account_service.remove_invalid_token(token, "text_stream")
-                        token = account_service.get_text_access_token(attempted_tokens)
-                    if token:
-                        continue
+                    # 401 不阻塞当前请求等待重登：立刻标记原账号交由后台任务处理，并切换其他健康账号重试
+                    account_service.mark_account_needs_relogin(token, "text_stream", reason=error_message)
+                    invalid_token_retries += 1
+                    if invalid_token_retries <= TEXT_INVALID_TOKEN_MAX_RETRIES and request_deadline > time.monotonic():
+                        next_token = (
+                            account_service.get_text_access_token(attempted_tokens, required_upload_quota=upload_count)
+                            if upload_count > 0
+                            else account_service.get_text_access_token(attempted_tokens)
+                        )
+                        if next_token:
+                            logger.warning({
+                                "event": "text_invalid_token_account_retry",
+                                "attempt": invalid_token_retries + 1,
+                            })
+                            token = next_token
+                            continue
+                    raise
                 raise
             finally:
                 if active_backend is not None:
@@ -1879,6 +1890,8 @@ def _generate_single_image(
     MAX_RATE_LIMIT_RETRIES = 2
     # 上游 403 风控错误最大重试次数（不拉黑账号）
     MAX_FORBIDDEN_RETRIES = 2
+    # 账号 401 立刻换号重试上限（原账号异步交给后台重登任务处理）
+    MAX_INVALID_TOKEN_RETRIES = 3
 
     text_reply_retry_count = 0
     tls_retry_count = 0
@@ -1887,6 +1900,7 @@ def _generate_single_image(
     concurrency_retry_count = 0
     rate_limit_retry_count = 0
     forbidden_retry_count = 0
+    invalid_token_retry_count = 0
     account_email = ""
     total_timeout_secs = float(config.image_poll_timeout_secs)
     request_deadline = time.monotonic() + total_timeout_secs
@@ -2093,6 +2107,7 @@ def _generate_single_image(
             concurrency_limited = not upload_limited and is_image_concurrency_error(exc)
             image_rate_limited = not upload_limited and not concurrency_limited and is_upstream_429_error(exc)
             forbidden_403 = is_upstream_403_error(exc)
+            invalid_token_401 = is_token_invalid_error(str(exc))
             cooldown_secs = float(config.image_timeout_retry_secs) if (
                 isinstance(exc, ImageStreamHardTimeoutError)
                 or concurrency_limited
@@ -2101,7 +2116,7 @@ def _generate_single_image(
                 token,
                 False,
                 cooldown_secs=cooldown_secs,
-                penalize=not forbidden_403 and not upload_limited and not image_rate_limited,
+                penalize=not forbidden_403 and not upload_limited and not image_rate_limited and not invalid_token_401,
             )
             if upload_limited:
                 account_service.mark_upload_rate_limited(token, reason=str(exc))
@@ -2187,13 +2202,19 @@ def _generate_single_image(
                     _sleep_until_deadline(request_deadline, wait_secs)
                     continue
             if not emitted_for_token and is_token_invalid_error(last_error):
-                refreshed_token = account_service.refresh_access_token(token, force=True, event="image_stream")
-                if refreshed_token and refreshed_token != token:
-                    token = refreshed_token
-                    continue
-                account_service.remove_invalid_token(token, "image_stream")
+                # 401 不阻塞当前生图请求等待重登：立刻标记原账号交由后台任务处理，并切换其他健康账号重试
+                account_service.mark_account_needs_relogin(token, "image_stream", reason=last_error)
                 failed_tokens.add(token)
-                continue
+                last_retryable_exc = exc
+                invalid_token_retry_count += 1
+                if invalid_token_retry_count <= MAX_INVALID_TOKEN_RETRIES and request_deadline > time.monotonic():
+                    logger.warning({
+                        "event": "image_invalid_token_account_retry",
+                        "account_email": account_email,
+                        "retry_count": invalid_token_retry_count,
+                        "index": index,
+                    })
+                    continue
             # TLS/SSL 连接错误：自动重试
             if not emitted_for_token and is_tls_connection_error(last_error):
                 tls_retry_count += 1

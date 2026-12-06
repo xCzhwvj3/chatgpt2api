@@ -176,7 +176,7 @@ function normalizeConfig(config: SettingsConfig): SettingsConfig {
     };
   return {
     ...config,
-    refresh_account_interval_minute: Number(config.refresh_account_interval_minute || 5),
+    refresh_account_interval_minute: Number(config.refresh_account_interval_minute || 30),
     image_retention_days: Number(config.image_retention_days || 30),
     image_poll_timeout_secs: Number(config.image_poll_timeout_secs || 120),
     image_account_concurrency: Number(config.image_account_concurrency || 3),

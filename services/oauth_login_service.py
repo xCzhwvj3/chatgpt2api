@@ -51,10 +51,15 @@ from services.proxy_service import proxy_settings
 class OAuthLoginError(Exception):
     """OAuth 桥流程中的可预期错误，会被 API 层翻译成 400。"""
 
+    def __init__(self, message: str, *, code: str = "", status_code: int = 0):
+        super().__init__(message)
+        self.code = str(code or "").strip()
+        self.status_code = int(status_code or 0)
+
 
 @dataclass(frozen=True)
 class OAuthCredential:
-    """入口校验完成后的单条账号凭证，密码与 2FA 仅在内存中用于本次登录。"""
+    """入口校验完成后的单条账号凭证，供首次登录与会话失效后的自动 OAuth 重登使用。"""
 
     email: str
     password: str
@@ -166,6 +171,29 @@ def _parse_json_safe(response: Any) -> dict[str, Any]:
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _extract_upstream_error_code(response: Any, data: dict[str, Any]) -> str:
+    """从上游响应中提取标准化错误码，供自动重登区分永久失败与瞬时错误。"""
+    status = int(getattr(response, "status_code", 0) or 0)
+    error_obj = data.get("error")
+    error_code = ""
+    error_msg = ""
+    if isinstance(error_obj, dict):
+        error_code = str(error_obj.get("code") or "").strip()
+        error_msg = str(error_obj.get("message") or "").strip()
+    elif isinstance(error_obj, str):
+        error_code = error_obj.strip()
+    if not error_msg:
+        error_msg = str(data.get("error_description") or data.get("message") or "").strip()
+
+    if error_code:
+        return error_code
+    if "invalid credentials" in error_msg.lower() or "wrong password" in error_msg.lower():
+        return "invalid_credentials"
+    if status == 429:
+        return "rate_limit_exceeded"
+    return f"http_{status}" if status else ""
 
 
 def _format_upstream_error(step_label: str, response: Any, data: dict[str, Any]) -> str:
@@ -436,7 +464,7 @@ class OAuthLoginService:
                 timeout=60,
             )
         except Exception as exc:
-            raise OAuthLoginError(f"换 token 网络异常: {exc}") from exc
+            raise OAuthLoginError(f"换 token 网络异常: {exc}", code="network_error") from exc
         finally:
             if owns_session:
                 session.close()
@@ -463,7 +491,9 @@ class OAuthLoginService:
                 flush=True,
             )
             raise OAuthLoginError(
-                f"OpenAI 拒绝换 token (HTTP {response.status_code}){': ' + detail if detail else ''}"
+                f"OpenAI 拒绝换 token (HTTP {response.status_code}){': ' + detail if detail else ''}",
+                code=_extract_upstream_error_code(response, data if isinstance(data, dict) else {}),
+                status_code=int(getattr(response, "status_code", 0) or 0),
             )
 
         access_token = str(data.get("access_token") or "").strip()
@@ -484,7 +514,12 @@ class OAuthLoginService:
             "id_token": id_token,
         }
 
-    def login_with_credentials(self, cred: OAuthCredential) -> dict[str, str]:
+    def login_with_credentials(
+        self,
+        cred: OAuthCredential,
+        *,
+        account: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
         """按标准 OAuth + PKCE 流程执行单账号登录（授权 → 密码校验 → 可选 TOTP 2FA → 换票）。"""
         verifier, challenge = self._generate_pkce()
         nonce = secrets.token_urlsafe(32)
@@ -511,7 +546,12 @@ class OAuthLoginService:
         }
         authorize_url = f"{auth_base}/api/accounts/authorize?{urlencode(params)}"
 
-        kwargs = proxy_settings.build_session_kwargs(impersonate="chrome", upstream=True, verify=False)
+        kwargs = proxy_settings.build_session_kwargs(
+            account=account,
+            impersonate="chrome",
+            upstream=True,
+            verify=False,
+        )
         session = requests.Session(**kwargs)
         try:
             session.cookies.set("oai-did", device_id, domain=".auth.openai.com")
@@ -536,11 +576,16 @@ class OAuthLoginService:
             try:
                 auth_resp = session.get(authorize_url, headers=nav_headers, allow_redirects=True, timeout=30)
             except Exception as exc:
-                raise OAuthLoginError(f"授权请求网络异常: {exc}") from exc
+                raise OAuthLoginError(f"授权请求网络异常: {exc}", code="network_error") from exc
 
             final_url = str(auth_resp.url or "")
             if auth_resp.status_code not in (200, 302):
-                raise OAuthLoginError(_format_upstream_error("发起 OAuth 授权", auth_resp, _parse_json_safe(auth_resp)))
+                auth_data = _parse_json_safe(auth_resp)
+                raise OAuthLoginError(
+                    _format_upstream_error("发起 OAuth 授权", auth_resp, auth_data),
+                    code=_extract_upstream_error_code(auth_resp, auth_data),
+                    status_code=int(getattr(auth_resp, "status_code", 0) or 0),
+                )
 
             if "/error" in final_url and "payload=" in final_url:
                 parsed_query = parse_qs(urlparse(final_url).query)
@@ -553,7 +598,10 @@ class OAuthLoginService:
                         error_code = str(error_payload.get("errorCode") or "").strip()
                     except Exception:
                         error_code = ""
-                raise OAuthLoginError(f"授权页返回错误{': ' + error_code if error_code else ''}")
+                raise OAuthLoginError(
+                    f"授权页返回错误{': ' + error_code if error_code else ''}",
+                    code=error_code or "authorize_error",
+                )
 
             callback_url = final_url if final_url.startswith(platform_oauth_redirect_uri) else ""
 
@@ -583,11 +631,15 @@ class OAuthLoginService:
                         timeout=30,
                     )
                 except Exception as exc:
-                    raise OAuthLoginError(f"密码校验网络异常: {exc}") from exc
+                    raise OAuthLoginError(f"密码校验网络异常: {exc}", code="network_error") from exc
 
                 pwd_data = _parse_json_safe(pwd_resp)
                 if pwd_resp.status_code != 200:
-                    raise OAuthLoginError(_format_upstream_error("密码校验", pwd_resp, pwd_data))
+                    raise OAuthLoginError(
+                        _format_upstream_error("密码校验", pwd_resp, pwd_data),
+                        code=_extract_upstream_error_code(pwd_resp, pwd_data),
+                        status_code=int(getattr(pwd_resp, "status_code", 0) or 0),
+                    )
 
                 next_url = _extract_callback_url(pwd_data)
                 page_info = pwd_data.get("page")
@@ -596,10 +648,10 @@ class OAuthLoginService:
                 # 3. 命中 MFA 挑战时依次触发 challenge 并提交 TOTP 6 位验证码
                 if page_type == "mfa_challenge" or "/mfa-challenge/" in next_url:
                     if not cred.totp_secret:
-                        raise OAuthLoginError("账号开启了 2FA，但导入行未提供 2FA 密钥")
+                        raise OAuthLoginError("账号开启了 2FA，但导入行未提供 2FA 密钥", code="missing_totp_secret")
                     factor_id = _extract_totp_factor_id(pwd_data, next_url)
                     if not factor_id:
-                        raise OAuthLoginError("未能从 MFA 挑战响应中识别 TOTP factor_id")
+                        raise OAuthLoginError("未能从 MFA 挑战响应中识别 TOTP factor_id", code="mfa_factor_missing")
 
                     mfa_referer = next_url or f"{auth_base}/mfa-challenge/{factor_id}"
                     mfa_headers = {**api_headers, "referer": mfa_referer}
@@ -613,10 +665,13 @@ class OAuthLoginService:
                             timeout=30,
                         )
                     except Exception as exc:
-                        raise OAuthLoginError(f"发起 2FA 挑战网络异常: {exc}") from exc
+                        raise OAuthLoginError(f"发起 2FA 挑战网络异常: {exc}", code="network_error") from exc
                     if issue_resp.status_code != 200:
+                        issue_data = _parse_json_safe(issue_resp)
                         raise OAuthLoginError(
-                            _format_upstream_error("发起 2FA 挑战", issue_resp, _parse_json_safe(issue_resp))
+                            _format_upstream_error("发起 2FA 挑战", issue_resp, issue_data),
+                            code=_extract_upstream_error_code(issue_resp, issue_data),
+                            status_code=int(getattr(issue_resp, "status_code", 0) or 0),
                         )
 
                     # 若距当前 30 秒 TOTP 窗口结束不足 3 秒，等待进入下一个窗口再提交，避免边界过期
@@ -633,14 +688,21 @@ class OAuthLoginService:
                             timeout=30,
                         )
                     except Exception as exc:
-                        raise OAuthLoginError(f"提交 2FA 验证码网络异常: {exc}") from exc
+                        raise OAuthLoginError(f"提交 2FA 验证码网络异常: {exc}", code="network_error") from exc
 
                     mfa_data = _parse_json_safe(mfa_resp)
                     if mfa_resp.status_code != 200:
-                        raise OAuthLoginError(_format_upstream_error("2FA 校验", mfa_resp, mfa_data))
+                        raise OAuthLoginError(
+                            _format_upstream_error("2FA 校验", mfa_resp, mfa_data),
+                            code=_extract_upstream_error_code(mfa_resp, mfa_data),
+                            status_code=int(getattr(mfa_resp, "status_code", 0) or 0),
+                        )
                     next_url = _extract_callback_url(mfa_data)
                 elif page_type == "email_otp_verification":
-                    raise OAuthLoginError("账号触发邮箱验证码校验，无法仅凭密码和 2FA 自动完成登录")
+                    raise OAuthLoginError(
+                        "账号触发邮箱验证码校验，无法仅凭密码和 2FA 自动完成登录",
+                        code="email_otp_verification",
+                    )
 
                 # 4. 若 continue_url 是 auth.openai.com 的中间跳转地址，沿重定向拿到 callback URL
                 if next_url and not next_url.startswith(platform_oauth_redirect_uri) and "code=" not in next_url:
@@ -656,7 +718,7 @@ class OAuthLoginService:
                                 timeout=30,
                             )
                         except Exception as exc:
-                            raise OAuthLoginError(f"跟随授权跳转网络异常: {exc}") from exc
+                            raise OAuthLoginError(f"跟随授权跳转网络异常: {exc}", code="network_error") from exc
                         location = str(hop_resp.headers.get("location") or "").strip()
                         if not location:
                             break
@@ -805,8 +867,11 @@ class OAuthLoginService:
                     "refresh_token": tokens["refresh_token"],
                     "id_token": tokens["id_token"],
                     "email": cred.email,
+                    "password": cred.password,
                     "source_type": "oauth_login",
                 }
+                if cred.totp_secret:
+                    payload["totp_secret"] = cred.totp_secret
                 add_result = account_service.add_account_items([payload])
                 refresh_result = account_service.refresh_accounts([tokens["access_token"]])
 

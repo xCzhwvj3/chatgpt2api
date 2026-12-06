@@ -12,6 +12,14 @@ from services.log_service import (
     LOG_TYPE_ACCOUNT,
     log_service,
 )
+from services.storage.account_identity import (
+    backfill_identity_fields,
+    decode_jwt_payload,
+    deduplicate_account_records,
+    extract_account_identity_tokens,
+    merge_duplicate_accounts,
+    merge_imported_account,
+)
 from services.storage.base import StorageBackend
 from utils.helper import anonymize_token
 
@@ -113,15 +121,7 @@ class AccountService:
 
     @staticmethod
     def _decode_jwt_payload(token: str) -> dict:
-        try:
-            payload = str(token or "").split(".")[1]
-            payload += "=" * ((4 - len(payload) % 4) % 4)
-            import base64
-            import json
-            data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+        return decode_jwt_payload(token)
 
     @staticmethod
     def _parse_time(value: object) -> datetime | None:
@@ -149,12 +149,30 @@ class AccountService:
         return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(tz).isoformat()
 
     def _load_accounts(self) -> dict[str, dict]:
-        accounts = self.storage.load_accounts()
-        return {
-            normalized["access_token"]: normalized
-            for item in accounts
+        raw_accounts = self.storage.load_accounts()
+        normalized_items = [
+            normalized
+            for item in raw_accounts
             if (normalized := self._normalize_account(item)) is not None
-        }
+        ]
+        deduped_items, removed = deduplicate_account_records(normalized_items)
+        accounts: dict[str, dict] = {}
+        for item in deduped_items:
+            normalized = self._normalize_account(item)
+            if normalized is not None:
+                accounts[normalized["access_token"]] = normalized
+        if removed > 0:
+            # 启动加载若发现历史重复账号（如 JSON/Git 后端），立即回写清理后的唯一列表
+            try:
+                self.storage.save_accounts([dict(item) for item in accounts.values()])
+            except Exception as exc:
+                print(f"[accounts] failed to persist deduplicated accounts on startup: {exc}", flush=True)
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                f"启动自动合并清理 {removed} 条重复账号",
+                {"removed": removed, "remaining": len(accounts)},
+            )
+        return accounts
 
     def _save_accounts(self) -> None:
         self._persist_full()
@@ -241,6 +259,76 @@ class AccountService:
                 else:
                     cleanup_tokens = [tk for tk in {old_token, new_token, latest_token} if tk]
                     self.storage.delete_accounts_by_tokens(cleanup_tokens, all_accounts)
+            else:
+                self.storage.save_accounts(all_accounts)
+
+    def _persist_account_mutations(
+        self,
+        *,
+        replacements: list[tuple[str, str]] | None = None,
+        upserts: list[str] | None = None,
+        deletes: list[str] | None = None,
+    ) -> None:
+        """在持久化锁下按序同步删除、token 轮换替换与增量 upsert，确保库与内存一致。"""
+        rep_list = [
+            (str(o or "").strip(), str(n or "").strip())
+            for o, n in (replacements or [])
+            if str(o or "").strip() and str(n or "").strip()
+        ]
+        upsert_list = list(dict.fromkeys(str(tk or "").strip() for tk in (upserts or []) if str(tk or "").strip()))
+        delete_list = list(dict.fromkeys(str(tk or "").strip() for tk in (deletes or []) if str(tk or "").strip()))
+        if not rep_list and not upsert_list and not delete_list:
+            return
+
+        with self._persist_lock:
+            with self._lock:
+                if self.storage.supports_incremental_accounts:
+                    delete_tokens: list[str] = []
+                    replace_ops: list[tuple[str, dict[str, Any]]] = []
+                    upsert_items: list[dict[str, Any]] = []
+                    handled_tokens: set[str] = set()
+
+                    for raw_del in delete_list:
+                        if raw_del not in self._accounts:
+                            delete_tokens.append(raw_del)
+
+                    for old_tk, new_tk in rep_list:
+                        latest_tk = self._resolve_access_token_locked(new_tk)
+                        if latest_tk in self._accounts:
+                            replace_ops.append((old_tk, dict(self._accounts[latest_tk])))
+                            handled_tokens.add(latest_tk)
+                        else:
+                            for tk in (old_tk, new_tk, latest_tk):
+                                if tk and tk not in self._accounts:
+                                    delete_tokens.append(tk)
+
+                    for raw_up in upsert_list:
+                        latest_tk = self._resolve_access_token_locked(raw_up)
+                        if latest_tk in handled_tokens:
+                            continue
+                        if latest_tk in self._accounts:
+                            upsert_items.append(dict(self._accounts[latest_tk]))
+                            handled_tokens.add(latest_tk)
+                        else:
+                            delete_tokens.append(raw_up)
+                            if latest_tk and latest_tk != raw_up:
+                                delete_tokens.append(latest_tk)
+
+                    delete_tokens = list(dict.fromkeys(delete_tokens))
+                    all_accounts: list[dict[str, Any]] = []
+                else:
+                    delete_tokens = []
+                    replace_ops = []
+                    upsert_items = []
+                    all_accounts = [dict(item) for item in self._accounts.values()]
+
+            if self.storage.supports_incremental_accounts:
+                if delete_tokens:
+                    self.storage.delete_accounts_by_tokens(delete_tokens, all_accounts)
+                for old_tk, latest_acc in replace_ops:
+                    self.storage.replace_account_token(old_tk, latest_acc, all_accounts)
+                if upsert_items:
+                    self.storage.upsert_accounts(upsert_items, all_accounts)
             else:
                 self.storage.save_accounts(all_accounts)
 
@@ -569,14 +657,16 @@ class AccountService:
         normalized = dict(item)
         normalized.pop("accessToken", None)
         normalized["access_token"] = access_token
+        # 自动从 JWT 声明补齐缺失的 email / user_id，确保导入阶段即可识别账号唯一身份
+        normalized = backfill_identity_fields(normalized)
         if str(normalized.get("type") or "").strip().lower() == "codex":
             normalized["export_type"] = "codex"
             normalized.pop("type", None)
         normalized["type"] = normalized.get("type") or "free"
         normalized["status"] = normalized.get("status") or "正常"
         normalized["quota"] = max(0, int(normalized.get("quota") if normalized.get("quota") is not None else 0))
-        normalized["email"] = normalized.get("email") or None
-        normalized["user_id"] = normalized.get("user_id") or None
+        normalized["email"] = str(normalized.get("email") or "").strip() or None
+        normalized["user_id"] = str(normalized.get("user_id") or "").strip() or None
         normalized["proxy"] = str(normalized.get("proxy") or "").strip()
         source_type = normalized.get("source_type")
         if not source_type and str(normalized.get("export_type") or "").strip().lower() == "codex":
@@ -837,6 +927,48 @@ class AccountService:
         finally:
             session.close()
 
+    def _migrate_runtime_token_state_locked(
+        self,
+        old_token: str,
+        new_token: str,
+        *,
+        clear_penalties: bool = False,
+    ) -> None:
+        """在持有主锁前提下，将旧 token 的内存运行态与别名迁移至新 token。"""
+        if not old_token or not new_token or old_token == new_token:
+            return
+        self._token_aliases[old_token] = new_token
+        old_inflight = int(self._image_inflight.pop(old_token, 0))
+        if old_inflight:
+            self._image_inflight[new_token] = int(self._image_inflight.get(new_token, 0)) + old_inflight
+        old_cooldown = float(self._image_cooldown_until.pop(old_token, 0.0))
+        if old_cooldown and not clear_penalties:
+            self._image_cooldown_until[new_token] = max(
+                old_cooldown,
+                float(self._image_cooldown_until.get(new_token, 0.0)),
+            )
+        old_fails = int(self._image_consecutive_fails.pop(old_token, 0))
+        if old_fails and not clear_penalties:
+            self._image_consecutive_fails[new_token] = max(
+                old_fails,
+                int(self._image_consecutive_fails.get(new_token, 0)),
+            )
+        old_flush = self._last_text_used_flush.pop(old_token, 0.0)
+        if old_flush:
+            self._last_text_used_flush[new_token] = max(
+                old_flush,
+                float(self._last_text_used_flush.get(new_token, 0.0)),
+            )
+        old_probe = self._watcher_limited_probe_at.pop(old_token, 0.0)
+        if old_probe:
+            self._watcher_limited_probe_at[new_token] = max(
+                old_probe,
+                float(self._watcher_limited_probe_at.get(new_token, 0.0)),
+            )
+        old_refresh_lock = self._token_refresh_locks.pop(old_token, None)
+        if old_refresh_lock is not None:
+            self._token_refresh_locks.setdefault(new_token, old_refresh_lock)
+
     def _apply_refreshed_tokens(
         self,
         old_access_token: str,
@@ -884,37 +1016,11 @@ class AccountService:
             rotated = new_token != old_token
             if rotated:
                 self._accounts.pop(old_token, None)
-                self._token_aliases[old_token] = new_token
-                old_inflight = int(self._image_inflight.pop(old_token, 0))
-                if old_inflight:
-                    self._image_inflight[new_token] = int(self._image_inflight.get(new_token, 0)) + old_inflight
-                old_cooldown = float(self._image_cooldown_until.pop(old_token, 0.0))
-                if old_cooldown and not restore_abnormal:
-                    self._image_cooldown_until[new_token] = max(
-                        old_cooldown,
-                        float(self._image_cooldown_until.get(new_token, 0.0)),
-                    )
-                old_fails = int(self._image_consecutive_fails.pop(old_token, 0))
-                if old_fails and not restore_abnormal:
-                    self._image_consecutive_fails[new_token] = max(
-                        old_fails,
-                        int(self._image_consecutive_fails.get(new_token, 0)),
-                    )
-                old_flush = self._last_text_used_flush.pop(old_token, 0.0)
-                if old_flush:
-                    self._last_text_used_flush[new_token] = max(
-                        old_flush,
-                        float(self._last_text_used_flush.get(new_token, 0.0)),
-                    )
-                old_probe = self._watcher_limited_probe_at.pop(old_token, 0.0)
-                if old_probe:
-                    self._watcher_limited_probe_at[new_token] = max(
-                        old_probe,
-                        float(self._watcher_limited_probe_at.get(new_token, 0.0)),
-                    )
-                old_refresh_lock = self._token_refresh_locks.pop(old_token, None)
-                if old_refresh_lock is not None:
-                    self._token_refresh_locks.setdefault(new_token, old_refresh_lock)
+                self._migrate_runtime_token_state_locked(
+                    old_token,
+                    new_token,
+                    clear_penalties=restore_abnormal,
+                )
             elif restore_abnormal:
                 self._image_cooldown_until.pop(new_token, None)
                 self._image_consecutive_fails.pop(new_token, None)
@@ -1981,60 +2087,179 @@ class AccountService:
     def add_accounts(self, tokens: list[str], source_type: str = "web") -> dict:
         tokens = list(dict.fromkeys(token for token in tokens if token))
         if not tokens:
-            return {"added": 0, "skipped": 0, "items": self.list_accounts()}
+            return {"added": 0, "updated": 0, "skipped": 0, "items": self.list_accounts()}
         return self._add_account_payloads([
             {"access_token": token, "source_type": self._normalize_source_type(source_type)}
             for token in tokens
         ])
 
     def _add_account_payloads(self, payloads: list[dict]) -> dict:
-        deduped: dict[str, dict] = {}
-        for payload in payloads:
-            if not isinstance(payload, dict):
-                continue
+        valid_payloads = [
+            payload
+            for payload in payloads
+            if isinstance(payload, dict) and self._account_payload_token(payload)
+        ]
+        if not valid_payloads:
+            return {"added": 0, "updated": 0, "skipped": 0, "items": self.list_accounts()}
+
+        # 同一导入批次内先按 access_token 与账号唯一身份（uid/email/sub）归并，后出现的记录更新前者
+        batch_items: list[dict] = []
+        batch_key_to_idx: dict[str, int] = {}
+        batch_superseded_tokens: dict[str, str] = {}
+        for payload in valid_payloads:
             access_token = self._account_payload_token(payload)
-            if not access_token:
-                continue
-            current = deduped.get(access_token, {})
-            deduped[access_token] = {**current, **payload, "access_token": access_token}
+            lookup_keys = {f"tok:{access_token}", *extract_account_identity_tokens(payload)}
+            matched_indices = sorted({batch_key_to_idx[k] for k in lookup_keys if k in batch_key_to_idx})
+            if not matched_indices:
+                idx = len(batch_items)
+                batch_items.append({**payload, "access_token": access_token})
+                for k in lookup_keys:
+                    batch_key_to_idx[k] = idx
+            else:
+                primary_idx = matched_indices[0]
+                merged_existing = batch_items[primary_idx]
+                for extra_idx in matched_indices[1:]:
+                    extra_item = batch_items[extra_idx]
+                    extra_tok = self._account_payload_token(extra_item)
+                    if extra_tok and extra_tok != access_token:
+                        batch_superseded_tokens[extra_tok] = access_token
+                    merged_existing = merge_imported_account(merged_existing, extra_item)
+                    batch_items[extra_idx] = {}
+                prev_tok = self._account_payload_token(merged_existing)
+                if prev_tok and prev_tok != access_token:
+                    batch_superseded_tokens[prev_tok] = access_token
+                merged_payload = merge_imported_account(
+                    merged_existing,
+                    {**payload, "access_token": access_token},
+                )
+                batch_items[primary_idx] = merged_payload
+                for k, v in list(batch_key_to_idx.items()):
+                    if v in matched_indices:
+                        batch_key_to_idx[k] = primary_idx
+                for k in {f"tok:{access_token}", *extract_account_identity_tokens(merged_payload)}:
+                    batch_key_to_idx[k] = primary_idx
 
-        if not deduped:
-            return {"added": 0, "skipped": 0, "items": self.list_accounts()}
+        deduped_payloads = [item for item in batch_items if item]
+        if not deduped_payloads:
+            return {"added": 0, "updated": 0, "skipped": 0, "items": self.list_accounts()}
 
-        changed_tokens: list[str] = []
-        with self._lock:
+        upsert_tokens: list[str] = []
+        replaced_pairs: list[tuple[str, str]] = []
+        deleted_tokens: list[str] = []
+        with self._image_slot_condition:
+            # 单次构建号池身份倒排索引，避免批量导入时重复扫描与 JWT 解码
+            identity_index: dict[str, set[str]] = {}
+            for existing_tok, existing_acc in self._accounts.items():
+                for id_tok in extract_account_identity_tokens(existing_acc):
+                    identity_index.setdefault(id_tok, set()).add(existing_tok)
+
             added = 0
-            skipped = 0
-            for access_token, payload in deduped.items():
-                current = self._accounts.get(access_token)
-                if current is None:
+            updated = 0
+            for payload in deduped_payloads:
+                access_token = self._account_payload_token(payload)
+                if not access_token:
+                    continue
+
+                matched_tokens: list[str] = []
+                resolved_tok = self._resolve_access_token_locked(access_token)
+                if resolved_tok in self._accounts:
+                    matched_tokens.append(resolved_tok)
+                for id_tok in extract_account_identity_tokens(payload):
+                    for candidate_tok in identity_index.get(id_tok, ()):
+                        if candidate_tok in self._accounts and candidate_tok not in matched_tokens:
+                            matched_tokens.append(candidate_tok)
+
+                if not matched_tokens:
                     added += 1
                     self._cumulative_total += 1
                     self._save_cumulative_total()
-                    current = {"created_at": self._now()}
-                else:
-                    skipped += 1
-                incoming = dict(payload)
-                if not incoming.get("created_at"):
-                    incoming.pop("created_at", None)
-                account = self._normalize_account(
-                    {
-                        **current,
-                        **incoming,
-                        "access_token": access_token,
-                        "type": str(incoming.get("type") or current.get("type") or "free"),
-                    }
-                )
-                if account is not None:
+                    incoming = dict(payload)
+                    if not incoming.get("created_at"):
+                        incoming.pop("created_at", None)
+                    account = self._normalize_account(
+                        {
+                            "created_at": self._now(),
+                            **incoming,
+                            "access_token": access_token,
+                            "type": str(incoming.get("type") or "free"),
+                        }
+                    )
+                    if account is None:
+                        continue
                     self._accounts[access_token] = account
-                    changed_tokens.append(access_token)
+                    for id_tok in extract_account_identity_tokens(account):
+                        identity_index.setdefault(id_tok, set()).add(access_token)
+                    upsert_tokens.append(access_token)
+                else:
+                    updated += 1
+                    existing_records = [self._accounts[tk] for tk in matched_tokens]
+                    existing_base = (
+                        existing_records[0]
+                        if len(existing_records) == 1
+                        else merge_duplicate_accounts(existing_records)
+                    )
+                    merged_raw = merge_imported_account(existing_base, payload)
+                    account = self._normalize_account(
+                        {
+                            **merged_raw,
+                            "access_token": access_token,
+                            "type": str(merged_raw.get("type") or existing_base.get("type") or "free"),
+                        }
+                    )
+                    if account is None:
+                        continue
+
+                    for old_tok in matched_tokens:
+                        old_acc = self._accounts.get(old_tok)
+                        if old_acc is not None:
+                            for old_id in extract_account_identity_tokens(old_acc):
+                                bucket = identity_index.get(old_id)
+                                if bucket is not None:
+                                    bucket.discard(old_tok)
+                        if old_tok != access_token:
+                            self._accounts.pop(old_tok, None)
+                            self._migrate_runtime_token_state_locked(
+                                old_tok,
+                                access_token,
+                                clear_penalties=(account.get("status") == "正常"),
+                            )
+
+                    if account.get("status") == "正常":
+                        self._image_cooldown_until.pop(access_token, None)
+                        self._image_consecutive_fails.pop(access_token, None)
+
+                    self._accounts[access_token] = account
+                    for id_tok in extract_account_identity_tokens(account):
+                        identity_index.setdefault(id_tok, set()).add(access_token)
+
+                    old_non_matching = [tk for tk in matched_tokens if tk != access_token]
+                    if old_non_matching:
+                        replaced_pairs.append((old_non_matching[0], access_token))
+                        for extra_old in old_non_matching[1:]:
+                            deleted_tokens.append(extra_old)
+                    else:
+                        upsert_tokens.append(access_token)
+
+            for superseded_tok, final_tok in batch_superseded_tokens.items():
+                resolved_final = self._resolve_access_token_locked(final_tok)
+                if superseded_tok != resolved_final and resolved_final in self._accounts:
+                    self._token_aliases[superseded_tok] = resolved_final
+
             self._check_account_alert_locked()
-            items = [dict(item) for item in self._accounts.values()]
-        if changed_tokens:
-            self._persist_upsert_tokens(changed_tokens)
-        log_service.add(LOG_TYPE_ACCOUNT, f"新增 {added} 个账号，跳过 {skipped} 个",
-                        {"added": added, "skipped": skipped})
-        return {"added": added, "skipped": skipped, "items": items}
+            self._image_slot_condition.notify_all()
+            items = [self.sanitize_public_account(item) for item in self._accounts.values()]
+
+        self._persist_account_mutations(
+            replacements=replaced_pairs,
+            upserts=upsert_tokens,
+            deletes=deleted_tokens,
+        )
+        log_service.add(
+            LOG_TYPE_ACCOUNT,
+            f"新增 {added} 个账号，更新 {updated} 个",
+            {"added": added, "updated": updated, "skipped": updated},
+        )
+        return {"added": added, "updated": updated, "skipped": updated, "items": items}
 
     def delete_accounts(self, tokens: list[str]) -> dict:
         target_set = set(token for token in tokens if token)
@@ -2083,6 +2308,7 @@ class AccountService:
         removed_rate_limited = False
         changed = False
         status_changed = False
+        merged_duplicate_tokens: list[str] = []
         result_account: dict | None = None
         with self._image_slot_condition:
             access_token = self._resolve_access_token_locked(access_token)
@@ -2104,8 +2330,45 @@ class AccountService:
                 self._image_slot_condition.notify_all()
                 removed_rate_limited = True
             else:
-                # 字段完全未变化时直接返回，避免无意义的写库与刷屏日志
-                if account == current:
+                # 若本次更新补全或变更了身份字段，检查并合并号池中同身份的已有记录（防非 JWT 令牌在刷新后产生重复）
+                identity_changed = (
+                    account.get("email") != current.get("email")
+                    or account.get("user_id") != current.get("user_id")
+                )
+                if identity_changed:
+                    account_ids = extract_account_identity_tokens(account)
+                    if account_ids:
+                        for other_tok, other_acc in list(self._accounts.items()):
+                            if other_tok == access_token:
+                                continue
+                            if account_ids & extract_account_identity_tokens(other_acc):
+                                merged_duplicate_tokens.append(other_tok)
+
+                if merged_duplicate_tokens:
+                    other_records = [self._accounts[tk] for tk in merged_duplicate_tokens]
+                    merged_others = merge_duplicate_accounts(other_records)
+                    combined = merge_imported_account(merged_others, account)
+                    # 合并统计计数并保留最早创建时间与最近使用时间
+                    combined["success"] = int(account.get("success") or 0) + int(merged_others.get("success") or 0)
+                    combined["fail"] = int(account.get("fail") or 0) + int(merged_others.get("fail") or 0)
+                    cur_created = self._parse_time(account.get("created_at"))
+                    oth_created = self._parse_time(merged_others.get("created_at"))
+                    if cur_created and (not oth_created or cur_created < oth_created):
+                        combined["created_at"] = account.get("created_at")
+                    cur_used = self._parse_time(account.get("last_used_at"))
+                    oth_used = self._parse_time(merged_others.get("last_used_at"))
+                    if oth_used and (not cur_used or oth_used > cur_used):
+                        combined["last_used_at"] = merged_others.get("last_used_at")
+                    normalized_combined = self._normalize_account({**combined, "access_token": access_token})
+                    if normalized_combined is not None:
+                        account = normalized_combined
+                    for other_tok in merged_duplicate_tokens:
+                        self._accounts.pop(other_tok, None)
+                        self._migrate_runtime_token_state_locked(other_tok, access_token)
+                    self._image_slot_condition.notify_all()
+
+                # 字段完全未变化且未合并重复记录时直接返回，避免无意义的写库与刷屏日志
+                if not merged_duplicate_tokens and account == current:
                     return dict(account)
                 changed = True
                 status_changed = current.get("status") != account.get("status")
@@ -2124,7 +2387,23 @@ class AccountService:
             return None
         if changed and result_account is not None:
             if persist:
-                self._persist_upsert_tokens([access_token])
+                if merged_duplicate_tokens:
+                    self._persist_account_mutations(
+                        replacements=[(merged_duplicate_tokens[0], access_token)],
+                        deletes=merged_duplicate_tokens[1:],
+                    )
+                else:
+                    self._persist_upsert_tokens([access_token])
+            if merged_duplicate_tokens:
+                log_service.add(
+                    LOG_TYPE_ACCOUNT,
+                    f"刷新信息时自动合并 {len(merged_duplicate_tokens)} 条同身份重复账号",
+                    {
+                        "token": anonymize_token(access_token),
+                        "email": result_account.get("email"),
+                        "merged": len(merged_duplicate_tokens),
+                    },
+                )
             if not quiet and (not log_only_status_change or status_changed):
                 log_service.add(
                     LOG_TYPE_ACCOUNT,
@@ -2783,7 +3062,14 @@ class AccountService:
         defer_invalid_removal: bool = True,
         max_workers: int | None = None,
     ) -> dict[str, Any]:
-        access_tokens = list(dict.fromkeys(token for token in access_tokens if token))
+        # 先解析已被同账号导入合并/轮换替换的旧 token 别名，避免同一账号被并发重复刷新
+        access_tokens = list(
+            dict.fromkeys(
+                resolved
+                for token in access_tokens
+                if token and (resolved := self.resolve_access_token(token) or token)
+            )
+        )
         if not access_tokens:
             items = self.list_accounts()
             result = {"refreshed": 0, "errors": [], "items": items, "relogined": 0}

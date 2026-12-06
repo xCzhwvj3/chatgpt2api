@@ -769,6 +769,7 @@ class OAuthLoginService:
             "processed": job["processed"],
             "succeeded": job["succeeded"],
             "added": job["added"],
+            "updated": job.get("updated", job["skipped"]),
             "skipped": job["skipped"],
             "refreshed": job["refreshed"],
             "failed": job["failed"],
@@ -799,6 +800,7 @@ class OAuthLoginService:
             "processed": 0,
             "succeeded": 0,
             "added": 0,
+            "updated": 0,
             "skipped": 0,
             "refreshed": 0,
             "failed": 0,
@@ -846,6 +848,7 @@ class OAuthLoginService:
 
         succeeded = 0
         added_total = 0
+        updated_total = 0
         skipped_total = 0
         refreshed_total = 0
         failed = 0
@@ -856,6 +859,7 @@ class OAuthLoginService:
                 "email": cred.email,
                 "ok": False,
                 "added": 0,
+                "updated": 0,
                 "skipped": 0,
                 "refreshed": 0,
                 "error": "",
@@ -876,6 +880,11 @@ class OAuthLoginService:
                 refresh_result = account_service.refresh_accounts([tokens["access_token"]])
 
                 added_cnt = int(add_result.get("added") or 0)
+                updated_cnt = int(
+                    add_result.get("updated")
+                    if add_result.get("updated") is not None
+                    else (add_result.get("skipped") or 0)
+                )
                 skipped_cnt = int(add_result.get("skipped") or 0)
                 refreshed_cnt = int(refresh_result.get("refreshed") or 0)
                 refresh_errors = refresh_result.get("errors") or []
@@ -885,12 +894,14 @@ class OAuthLoginService:
 
                 succeeded += 1
                 added_total += added_cnt
+                updated_total += updated_cnt
                 skipped_total += skipped_cnt
                 refreshed_total += refreshed_cnt
 
                 item_result.update({
                     "ok": True,
                     "added": added_cnt,
+                    "updated": updated_cnt,
                     "skipped": skipped_cnt,
                     "refreshed": refreshed_cnt,
                     "error": f"已入库，刷新信息失败: {refresh_err_msg}" if refresh_err_msg else "",
@@ -907,6 +918,7 @@ class OAuthLoginService:
                     job["processed"] = index
                     job["succeeded"] = succeeded
                     job["added"] = added_total
+                    job["updated"] = updated_total
                     job["skipped"] = skipped_total
                     job["refreshed"] = refreshed_total
                     job["failed"] = failed
@@ -923,12 +935,13 @@ class OAuthLoginService:
         )
         log_service.add(
             LOG_TYPE_ACCOUNT,
-            f"批量 OAuth 登录完成：成功 {succeeded}，失败 {failed}，新增 {added_total}",
+            f"批量 OAuth 登录完成：成功 {succeeded}，失败 {failed}，新增 {added_total}，更新 {updated_total}",
             {
                 "job_id": job_id,
                 "total": len(credentials),
                 "succeeded": succeeded,
                 "added": added_total,
+                "updated": updated_total,
                 "skipped": skipped_total,
                 "refreshed": refreshed_total,
                 "failed": failed,

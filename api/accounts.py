@@ -236,6 +236,7 @@ def create_router() -> APIRouter:
             if extra_tokens:
                 extra_result = account_service.add_accounts(extra_tokens)
                 result["added"] = int(result.get("added") or 0) + int(extra_result.get("added") or 0)
+                result["updated"] = int(result.get("updated") or 0) + int(extra_result.get("updated") or 0)
                 result["skipped"] = int(result.get("skipped") or 0) + int(extra_result.get("skipped") or 0)
         else:
             result = account_service.add_accounts(tokens)

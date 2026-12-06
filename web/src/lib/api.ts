@@ -77,6 +77,7 @@ type ModelListResponse = {
 type AccountMutationResponse = {
   items: Account[];
   added?: number;
+  updated?: number;
   skipped?: number;
   removed?: number;
   refreshed?: number;
@@ -379,6 +380,7 @@ export type OAuthBatchImportItemResult = {
   email: string;
   ok: boolean;
   added: number;
+  updated?: number;
   skipped: number;
   refreshed: number;
   error: string;
@@ -391,6 +393,7 @@ export type OAuthBatchImportJob = {
   processed: number;
   succeeded: number;
   added: number;
+  updated?: number;
   skipped: number;
   refreshed: number;
   failed: number;
@@ -799,6 +802,7 @@ export type CPAImportJob = {
   total: number;
   completed: number;
   added: number;
+  updated?: number;
   skipped: number;
   refreshed: number;
   failed: number;

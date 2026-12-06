@@ -49,6 +49,7 @@ def _normalize_import_job(raw: object, *, fail_unfinished: bool) -> dict | None:
         "total": int(raw.get("total") or 0),
         "completed": int(raw.get("completed") or 0),
         "added": int(raw.get("added") or 0),
+        "updated": int(raw.get("updated") if raw.get("updated") is not None else (raw.get("skipped") or 0)),
         "skipped": int(raw.get("skipped") or 0),
         "refreshed": int(raw.get("refreshed") or 0),
         "failed": int(raw.get("failed") or 0),
@@ -449,6 +450,7 @@ class Sub2APIImportService:
             "total": len(ids),
             "completed": 0,
             "added": 0,
+            "updated": 0,
             "skipped": 0,
             "refreshed": 0,
             "failed": 0,
@@ -521,6 +523,11 @@ class Sub2APIImportService:
             status="completed",
             completed=len(account_ids),
             added=int(add_result.get("added") or 0),
+            updated=int(
+                add_result.get("updated")
+                if add_result.get("updated") is not None
+                else (add_result.get("skipped") or 0)
+            ),
             skipped=int(add_result.get("skipped") or 0),
             refreshed=int(refresh_result.get("refreshed") or 0),
             failed=len(current.get("errors") or []),

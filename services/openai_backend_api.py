@@ -734,6 +734,8 @@ class OpenAIBackendAPI:
             # 三维度限流由 AccountService 统一综合判定，避免单维度耗尽误标全局限流
             "status": "正常",
         }
+        if bool(default_account.get("is_deactivated")):
+            result["is_deactivated"] = True
         logger.debug({
             "event": "backend_user_info_result",
             "email": result.get("email"),

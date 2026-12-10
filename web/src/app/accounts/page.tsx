@@ -651,12 +651,16 @@ function AccountsPageContent() {
               }));
 
               // 实时更新统计卡片：基数 + 已处理的恢复结果
+              let runningTotal = accounts.length;
               let runningActive = baseActive;
               let runningAbnormal = baseAbnormal;
               let runningDisabled = baseDisabled;
               for (const r of results) {
                 if (r.status === "成功") {
                   runningActive += 1;
+                  runningAbnormal -= 1;
+                } else if (r.status === "已移除") {
+                  runningTotal -= 1;
                   runningAbnormal -= 1;
                 } else if (r.status === "禁用") {
                   runningDisabled += 1;
@@ -665,7 +669,7 @@ function AccountsPageContent() {
                 // "异常"或"跳过"：保持异常状态不变
               }
               setRefreshSummary({
-                total: accounts.length,
+                total: runningTotal,
                 active: runningActive,
                 limited: baseLimited,
                 abnormal: runningAbnormal,

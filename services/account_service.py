@@ -148,6 +148,18 @@ class AccountService:
         tz = timezone(timedelta(hours=8))
         return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(tz).isoformat()
 
+    @staticmethod
+    def _is_deactivated_account_record(account: dict) -> bool:
+        """判断账号是否为上游明确停用（account_deactivated）后遗留的禁用记录。"""
+        if str(account.get("status") or "").strip() != "禁用":
+            return False
+        error_fields = (
+            account.get("last_oauth_relogin_error"),
+            account.get("last_refresh_error"),
+            account.get("last_token_refresh_error"),
+        )
+        return any("account_deactivated" in str(err or "").lower() for err in error_fields)
+
     def _load_accounts(self) -> dict[str, dict]:
         raw_accounts = self.storage.load_accounts()
         normalized_items = [
@@ -157,21 +169,39 @@ class AccountService:
         ]
         deduped_items, removed = deduplicate_account_records(normalized_items)
         accounts: dict[str, dict] = {}
+        deactivated_tokens: list[str] = []
         for item in deduped_items:
             normalized = self._normalize_account(item)
-            if normalized is not None:
-                accounts[normalized["access_token"]] = normalized
-        if removed > 0:
-            # 启动加载若发现历史重复账号（如 JSON/Git 后端），立即回写清理后的唯一列表
+            if normalized is None:
+                continue
+            if self._is_deactivated_account_record(normalized):
+                deactivated_tokens.append(normalized["access_token"])
+                continue
+            accounts[normalized["access_token"]] = normalized
+        if removed > 0 or deactivated_tokens:
+            # 启动加载若发现历史重复账号或已停用禁用账号，立即回写清理后的列表
             try:
-                self.storage.save_accounts([dict(item) for item in accounts.values()])
+                if removed > 0 or not getattr(self.storage, "supports_incremental_accounts", False):
+                    self.storage.save_accounts([dict(item) for item in accounts.values()])
+                else:
+                    self.storage.delete_accounts_by_tokens(
+                        deactivated_tokens,
+                        [dict(item) for item in accounts.values()],
+                    )
             except Exception as exc:
-                print(f"[accounts] failed to persist deduplicated accounts on startup: {exc}", flush=True)
-            log_service.add(
-                LOG_TYPE_ACCOUNT,
-                f"启动自动合并清理 {removed} 条重复账号",
-                {"removed": removed, "remaining": len(accounts)},
-            )
+                print(f"[accounts] failed to persist cleaned accounts on startup: {exc}", flush=True)
+            if removed > 0:
+                log_service.add(
+                    LOG_TYPE_ACCOUNT,
+                    f"启动自动合并清理 {removed} 条重复账号",
+                    {"removed": removed, "remaining": len(accounts)},
+                )
+            if deactivated_tokens:
+                log_service.add(
+                    LOG_TYPE_ACCOUNT,
+                    f"启动自动移除 {len(deactivated_tokens)} 个已停用禁用账号",
+                    {"removed": len(deactivated_tokens), "remaining": len(accounts)},
+                )
         return accounts
 
     def _save_accounts(self) -> None:
@@ -1091,6 +1121,19 @@ class AccountService:
             err_code = str(getattr(exc, "code", "") or "").strip()
             err_status = int(getattr(exc, "status_code", 0) or 0)
             err_msg = str(exc or "OAuth 重新登录失败")
+            if err_code == "account_deactivated":
+                self.delete_accounts([access_token], quiet=True)
+                log_service.add(
+                    LOG_TYPE_ACCOUNT,
+                    "账号已停用-自动移除",
+                    {
+                        "source": event,
+                        "token": anonymize_token(access_token),
+                        "email": email,
+                        "error": err_msg,
+                    },
+                )
+                return False, access_token, err_code, err_msg
             self._record_oauth_relogin_error(access_token, event, err_msg)
             if err_code == "rate_limit_exceeded" or err_status == 429:
                 with self._oauth_relogin_pace_lock:
@@ -1101,22 +1144,6 @@ class AccountService:
                 log_service.add(
                     LOG_TYPE_ACCOUNT,
                     "OAuth 重新登录触发限流，全局暂停自动重登 5 分钟",
-                    {
-                        "source": event,
-                        "token": anonymize_token(access_token),
-                        "email": email,
-                        "error": err_msg,
-                    },
-                )
-            elif err_code == "account_deactivated":
-                self.update_account(
-                    access_token,
-                    {"status": "禁用", "quota": 0, "needs_relogin": False, "needs_relogin_at": None},
-                    quiet=True,
-                )
-                log_service.add(
-                    LOG_TYPE_ACCOUNT,
-                    "账号已停用-标记禁用",
                     {
                         "source": event,
                         "token": anonymize_token(access_token),
@@ -1515,7 +1542,7 @@ class AccountService:
 
         if progress_id:
             if err_code == "account_deactivated":
-                self.update_relogin_progress(progress_id, access_token, "禁用", err_msg)
+                self.update_relogin_progress(progress_id, access_token, "已移除", err_msg)
             elif err_code == "missing_credentials":
                 self.update_relogin_progress(progress_id, access_token, "跳过", err_msg)
             else:
@@ -2261,12 +2288,12 @@ class AccountService:
         )
         return {"added": added, "updated": updated, "skipped": updated, "items": items}
 
-    def delete_accounts(self, tokens: list[str]) -> dict:
+    def delete_accounts(self, tokens: list[str], *, quiet: bool = False) -> dict:
         target_set = set(token for token in tokens if token)
         if not target_set:
             return {"removed": 0, "items": self.list_accounts()}
         deleted_tokens: list[str] = []
-        with self._lock:
+        with self._image_slot_condition:
             target_set = {self._resolve_access_token_locked(token) for token in target_set if token}
             removed = sum(self._accounts.pop(token, None) is not None for token in target_set)
             for token in target_set:
@@ -2288,10 +2315,12 @@ class AccountService:
                     self._index = 0
                 deleted_tokens = list(target_set)
                 self._check_account_alert_locked()
+                self._image_slot_condition.notify_all()
             items = [dict(item) for item in self._accounts.values()]
         if deleted_tokens:
             self._persist_delete_tokens(deleted_tokens)
-            log_service.add(LOG_TYPE_ACCOUNT, f"删除 {removed} 个账号", {"removed": removed})
+            if not quiet:
+                log_service.add(LOG_TYPE_ACCOUNT, f"删除 {removed} 个账号", {"removed": removed})
         return {"removed": removed, "items": items}
 
     def update_account(
@@ -2899,6 +2928,21 @@ class AccountService:
                 ):
                     self.remove_invalid_token(active_token, event)
                 raise
+        if result.pop("is_deactivated", False):
+            existing = self.get_account(active_token)
+            email = str((result.get("email") or (existing or {}).get("email") or "")).strip()
+            self.delete_accounts([active_token], quiet=True)
+            log_service.add(
+                LOG_TYPE_ACCOUNT,
+                "账号已停用-自动移除",
+                {
+                    "source": event,
+                    "token": anonymize_token(active_token),
+                    "email": email,
+                    "error": "账号已被禁用 (is_deactivated)",
+                },
+            )
+            return None
         # 将刷新成功后的错误清零字段合并进 result，避免先改内存导致无变更判定失真
         result["invalid_count"] = 0
         result["last_invalid_at"] = None
@@ -2969,7 +3013,7 @@ class AccountService:
     def update_refresh_progress(self, progress_id: str, token: str) -> None:
         """刷新单个账号后，更新进度计数。"""
         account = self.get_account(token)
-        status = str(account.get("status") or "正常").strip() if account else "正常"
+        status = str(account.get("status") or "正常").strip() if account else ""
         quota = max(0, int(account.get("quota") or 0)) if account else 0
         upload_quota = self._effective_upload_quota(account) if account else None
 
@@ -2978,7 +3022,8 @@ class AccountService:
             if progress is None:
                 return
             progress["processed"] += 1
-            progress["status_counts"][status] = progress["status_counts"].get(status, 0) + 1
+            if status:
+                progress["status_counts"][status] = progress["status_counts"].get(status, 0) + 1
             progress["total_quota"] += quota
             if status == "正常" and upload_quota is not None:
                 progress["total_upload_quota"] = int(progress.get("total_upload_quota") or 0) + upload_quota

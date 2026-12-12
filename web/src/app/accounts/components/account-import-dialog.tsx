@@ -35,17 +35,29 @@ import {
   createAccounts,
   fetchAccounts,
   fetchOAuthBatchImportJob,
+  fetchRefreshProgress,
   finishOAuthLogin,
+  importCredentialTokenBatch,
   startOAuthBatchImport,
   startOAuthLogin,
   type Account,
   type AccountImportPayload,
+  type CredentialTokenBatchImportResponse,
   type OAuthBatchImportJob,
   type OAuthLoginStartResponse,
+  type RefreshProgressResponse,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-type ImportMethod = "menu" | "token" | "session" | "codex-auth" | "account-json" | "oauth" | "oauth-batch";
+type ImportMethod =
+  | "menu"
+  | "token"
+  | "session"
+  | "codex-auth"
+  | "account-json"
+  | "oauth"
+  | "oauth-batch"
+  | "credential-token-batch";
 
 type AccountImportDialogProps = {
   disabled?: boolean;
@@ -213,10 +225,16 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
   const [batchFileLineCount, setBatchFileLineCount] = useState(0);
   const [batchTextInput, setBatchTextInput] = useState("");
   const [batchJob, setBatchJob] = useState<OAuthBatchImportJob | null>(null);
+  const [credTokenFile, setCredTokenFile] = useState<File | null>(null);
+  const [credTokenFileLineCount, setCredTokenFileLineCount] = useState(0);
+  const [credTokenTextInput, setCredTokenTextInput] = useState("");
+  const [credTokenResult, setCredTokenResult] = useState<CredentialTokenBatchImportResponse | null>(null);
+  const [credTokenRefreshProgress, setCredTokenRefreshProgress] = useState<RefreshProgressResponse | null>(null);
 
   const txtInputRef = useRef<HTMLInputElement | null>(null);
   const accountJsonInputRef = useRef<HTMLInputElement | null>(null);
   const oauthBatchFileInputRef = useRef<HTMLInputElement | null>(null);
+  const credTokenBatchFileInputRef = useRef<HTMLInputElement | null>(null);
   const batchPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const batchPollSeqRef = useRef(0);
 
@@ -248,6 +266,11 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
     setBatchFileLineCount(0);
     setBatchTextInput("");
     setBatchJob(null);
+    setCredTokenFile(null);
+    setCredTokenFileLineCount(0);
+    setCredTokenTextInput("");
+    setCredTokenResult(null);
+    setCredTokenRefreshProgress(null);
   };
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -386,6 +409,120 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
       }, 1000);
     } catch (error) {
       const message = error instanceof Error ? error.message : "提交批量 OAuth 登录失败";
+      toast.error(message);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleCredTokenBatchFileSelected = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toast.error("凭证文件不能超过 10MB");
+      return;
+    }
+    try {
+      const content = await readFileAsText(file);
+      const lineCount = countCredentialLines(content);
+      if (lineCount === 0) {
+        toast.error("文件中没有读取到非空凭证行");
+        return;
+      }
+      setCredTokenFile(file);
+      setCredTokenFileLineCount(lineCount);
+      toast.success(`已选择 ${file.name}（检测到 ${lineCount} 行记录）`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "读取凭证文件失败";
+      toast.error(message);
+    }
+  };
+
+  const handleImportCredTokenBatch = async () => {
+    if (!credTokenFile && !credTokenTextInput.trim()) {
+      toast.error("请先选择凭证文件或粘贴账号列表");
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await importCredentialTokenBatch({
+        file: credTokenFile,
+        content: credTokenTextInput,
+      });
+      setCredTokenResult(res);
+      setCredTokenRefreshProgress(
+        res.progress_id
+          ? {
+              total: res.total,
+              processed: 0,
+              done: false,
+              error: null,
+              status_counts: { 正常: 0, 限流: 0, 异常: 0, 禁用: 0 },
+            }
+          : null,
+      );
+      setCredTokenFile(null);
+      setCredTokenFileLineCount(0);
+      setCredTokenTextInput("");
+      onImported(res.items);
+      toast.success(
+        `已导入 ${res.total} 个账号（新增 ${res.added}，更新 ${res.updated}），后台正在刷新配额`,
+      );
+
+      if (res.progress_id) {
+        stopBatchPolling();
+        const pollSeq = batchPollSeqRef.current;
+        const progressId = res.progress_id;
+        const pollRefresh = async () => {
+          try {
+            const latest = await fetchRefreshProgress(progressId);
+            if (pollSeq !== batchPollSeqRef.current) {
+              return;
+            }
+            setCredTokenRefreshProgress(latest);
+            if (latest.done) {
+              stopBatchPolling();
+              try {
+                const refreshedAccounts = await fetchAccounts();
+                onImported(refreshedAccounts.items);
+              } catch {
+                // 列表拉取失败不影响结果展示
+              }
+              if (latest.error) {
+                toast.error(`账号刷新失败：${latest.error}`);
+              } else {
+                const refreshed = latest.result?.refreshed ?? latest.processed;
+                const errCount = latest.result?.errors?.length ?? 0;
+                if (errCount > 0) {
+                  toast.info(`配额刷新完成：成功 ${refreshed} 个，${errCount} 个异常/待自动重登`);
+                } else {
+                  toast.success(`配额刷新完成：全部 ${refreshed} 个账号已同步最新额度`);
+                }
+              }
+              return;
+            }
+            batchPollTimerRef.current = setTimeout(() => {
+              void pollRefresh();
+            }, 1000);
+          } catch (pollError) {
+            if (pollSeq !== batchPollSeqRef.current) {
+              return;
+            }
+            stopBatchPolling();
+            const msg = pollError instanceof Error ? pollError.message : "获取刷新进度失败";
+            toast.error(msg);
+          }
+        };
+        batchPollTimerRef.current = setTimeout(() => {
+          void pollRefresh();
+        }, 800);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "批量导入账号凭证失败";
       toast.error(message);
     } finally {
       setIsSubmitting(false);
@@ -994,6 +1131,185 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
       );
     }
 
+    if (method === "credential-token-batch") {
+      const textLineCount = countCredentialLines(credTokenTextInput);
+      const totalInputLines = credTokenFileLineCount + textLineCount;
+      const refreshing = Boolean(credTokenRefreshProgress && !credTokenRefreshProgress.done);
+      const refreshPercent =
+        credTokenRefreshProgress && credTokenRefreshProgress.total > 0
+          ? Math.min(100, Math.round((credTokenRefreshProgress.processed / credTokenRefreshProgress.total) * 100))
+          : 0;
+
+      return (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => {
+                stopBatchPolling();
+                setCredTokenResult(null);
+                setCredTokenRefreshProgress(null);
+                setMethod("menu");
+              }}
+              disabled={refreshing}
+              className="inline-flex items-center gap-1 text-sm text-stone-500 transition hover:text-stone-800 disabled:opacity-50"
+            >
+              <ArrowLeft className="size-4" />
+              返回导入方式
+            </button>
+            {!credTokenResult ? (
+              <span className="text-xs text-stone-400">当前待提交约 {totalInputLines} 行</span>
+            ) : (
+              <span className="text-xs text-stone-500">
+                {refreshing ? "已入库，正在刷新配额..." : "入库与刷新已完成"}
+              </span>
+            )}
+          </div>
+
+          {!credTokenResult ? (
+            <>
+              <div className="rounded-2xl border border-stone-200 bg-stone-50 p-4 text-sm leading-6 text-stone-600 space-y-1">
+                <div className="font-medium text-stone-800">文件与格式说明</div>
+                <div>
+                  每行 4 列，支持{" "}
+                  <code className="rounded bg-white px-1.5 py-0.5 font-mono text-xs text-stone-800">
+                    账号----密码----2FA密钥----Access Token
+                  </code>
+                  （也兼容逗号 <code className="font-mono text-xs">,</code> 或制表符分隔，自动忽略空行、注释行与说明行）。
+                </div>
+                <div className="text-xs text-stone-500">
+                  直接使用文件内的 Access Token 秒级入库，并完整保存账号、密码、2FA 密钥和 Access Token，后续 Token 失效时可自动走 OAuth + 2FA 重登恢复。
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-dashed border-stone-200 bg-stone-50 p-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1">
+                    <div className="text-sm font-medium text-stone-800">上传凭证文件（TXT / CSV）</div>
+                    <div className="text-sm leading-6 text-stone-500">
+                      支持批量发货格式文件（单文件上限 10MB）。
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="rounded-xl border-stone-200 bg-white"
+                    onClick={() => credTokenBatchFileInputRef.current?.click()}
+                    disabled={isSubmitting}
+                  >
+                    <FileText className="size-4" />
+                    选择凭证文件
+                  </Button>
+                </div>
+                {credTokenFile ? (
+                  <div className="mt-3 flex items-center justify-between rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs text-stone-700">
+                    <div className="truncate">
+                      已选文件：<span className="font-medium text-stone-900">{credTokenFile.name}</span>（检测到 {credTokenFileLineCount} 行）
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCredTokenFile(null);
+                        setCredTokenFileLineCount(0);
+                      }}
+                      className="ml-2 rounded p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+                      aria-label="移除文件"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+              <input
+                ref={credTokenBatchFileInputRef}
+                type="file"
+                accept=".txt,.csv,text/plain"
+                className="hidden"
+                onChange={(event) => void handleCredTokenBatchFileSelected(event)}
+              />
+
+              <div className="space-y-2">
+                <label className="text-sm font-medium text-stone-700">或直接粘贴账号列表（可选）</label>
+                <Textarea
+                  placeholder={"user1@example.com----YourPassword----JBSWY3DPEHPK3PXP----eyJhbGciOiJSUzI1NiIs...\nuser2@example.com,YourPassword,JBSWY3DPEHPK3PXQ,eyJhbGciOiJSUzI1NiIs..."}
+                  value={credTokenTextInput}
+                  onChange={(event) => setCredTokenTextInput(event.target.value)}
+                  className="min-h-36 resize-none rounded-xl border-stone-200 font-mono text-xs"
+                />
+              </div>
+            </>
+          ) : (
+            <div className="space-y-3">
+              <div className="rounded-2xl border border-stone-200 bg-stone-50 p-4 space-y-3">
+                <div className="flex items-center justify-between text-sm">
+                  <div className="flex items-center gap-2 font-medium text-stone-800">
+                    {refreshing ? (
+                      <LoaderCircle className="size-4 animate-spin text-amber-600" />
+                    ) : (
+                      <CheckCircle2 className="size-4 text-emerald-600" />
+                    )}
+                    <span>
+                      {refreshing
+                        ? "已全部入库，正在后台刷新账号配额..."
+                        : "批量导入与配额刷新已完成"}
+                    </span>
+                  </div>
+                  {credTokenRefreshProgress ? (
+                    <span className="font-mono text-xs text-stone-600">
+                      {credTokenRefreshProgress.processed}/{credTokenRefreshProgress.total} ({refreshPercent}%)
+                    </span>
+                  ) : null}
+                </div>
+                {credTokenRefreshProgress ? (
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-stone-200">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-500 transition-all duration-300"
+                      style={{ width: `${refreshPercent}%` }}
+                    />
+                  </div>
+                ) : null}
+                <div className="grid grid-cols-4 gap-2 text-center text-xs">
+                  <div className="rounded-xl bg-white px-2 py-2 border border-stone-200">
+                    <div className="text-stone-400">识别有效</div>
+                    <div className="mt-0.5 font-semibold text-stone-900">{credTokenResult.total}</div>
+                  </div>
+                  <div className="rounded-xl bg-white px-2 py-2 border border-stone-200">
+                    <div className="text-stone-400">新增入库</div>
+                    <div className="mt-0.5 font-semibold text-emerald-700">{credTokenResult.added}</div>
+                  </div>
+                  <div className="rounded-xl bg-white px-2 py-2 border border-stone-200">
+                    <div className="text-stone-400">更新合并</div>
+                    <div className="mt-0.5 font-semibold text-stone-900">{credTokenResult.updated}</div>
+                  </div>
+                  <div className="rounded-xl bg-white px-2 py-2 border border-stone-200">
+                    <div className="text-stone-400">正常可用</div>
+                    <div className="mt-0.5 font-semibold text-emerald-700">
+                      {credTokenRefreshProgress?.status_counts?.["正常"] ?? 0}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {credTokenResult.parse_errors.length > 0 ? (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 space-y-1">
+                  <div className="font-medium">
+                    已忽略 {credTokenResult.parse_errors.length} 行格式异常/重复记录：
+                  </div>
+                  <div className="max-h-32 overflow-y-auto space-y-0.5 font-mono">
+                    {credTokenResult.parse_errors.map((err, idx) => (
+                      <div key={`${err.line}-${idx}`}>
+                        第 {err.line} 行{err.email ? ` (${err.email})` : ""}：{err.error}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+      );
+    }
+
     if (method === "account-json") {
       return (
         <div className="space-y-4">
@@ -1072,6 +1388,12 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
           description="用浏览器登录自己的 ChatGPT 账号，回填 callback URL 即可拿到 refresh_token，后台会自动续期。"
           icon={LogIn}
           onClick={() => setMethod("oauth")}
+        />
+        <MethodCard
+          title="批量导入凭证 + Access Token"
+          description="上传 TXT/CSV 文件或粘贴「账号----密码----2FA----Access Token」，完整保存密码与 2FA 并直接入库刷新。"
+          icon={FileText}
+          onClick={() => setMethod("credential-token-batch")}
         />
         <MethodCard
           title="批量 OAuth 登录导入（账号密码 + 2FA 文件）"
@@ -1155,6 +1477,8 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
                       ? "OAuth 登录已有账号"
                     : method === "oauth-batch"
                       ? "批量 OAuth 登录导入"
+                    : method === "credential-token-batch"
+                      ? "批量导入凭证 + Access Token"
                       : "导入账号 JSON"}
             </DialogTitle>
             <DialogDescription className="text-sm leading-6">
@@ -1170,6 +1494,8 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
                       ? "用浏览器跑一遍 OpenAI 标准 OAuth，拿回 refresh_token 后系统会自动续期。"
                     : method === "oauth-batch"
                       ? "上传凭证文件或粘贴账号列表，服务端按标准 OAuth 逐个登录并刷新入库。"
+                    : method === "credential-token-batch"
+                      ? "上传四列凭证文件或粘贴列表（账号、密码、2FA 密钥、Access Token），全部持久化保存并自动刷新配额。"
                       : "支持读取本项目导出的单账号对象或全部账号数组，并在提交前做数量确认。"}
             </DialogDescription>
           </DialogHeader>
@@ -1183,7 +1509,11 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
               onClick={() => handleOpenChange(false)}
               disabled={footerDisabled}
             >
-              {method === "oauth-batch" && batchJob ? (batchJob.done ? "关闭" : "后台继续并关闭") : "取消"}
+              {method === "oauth-batch" && batchJob
+                ? (batchJob.done ? "关闭" : "后台继续并关闭")
+                : method === "credential-token-batch" && credTokenResult
+                  ? (credTokenRefreshProgress && !credTokenRefreshProgress.done ? "后台继续并关闭" : "关闭")
+                  : "取消"}
             </Button>
             {method === "token" ? (
               <Button
@@ -1244,6 +1574,28 @@ export function AccountImportDialog({ disabled, onImported }: AccountImportDialo
                 onClick={() => {
                   stopBatchPolling();
                   setBatchJob(null);
+                }}
+              >
+                继续导入新一批
+              </Button>
+            ) : null}
+            {method === "credential-token-batch" && !credTokenResult ? (
+              <Button
+                className="h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800"
+                onClick={() => void handleImportCredTokenBatch()}
+                disabled={footerDisabled || (!credTokenFile && !credTokenTextInput.trim())}
+              >
+                {isSubmitting ? <LoaderCircle className="size-4 animate-spin" /> : null}
+                开始批量导入
+              </Button>
+            ) : null}
+            {method === "credential-token-batch" && credTokenResult && (!credTokenRefreshProgress || credTokenRefreshProgress.done) ? (
+              <Button
+                className="h-10 rounded-xl bg-stone-950 px-5 text-white hover:bg-stone-800"
+                onClick={() => {
+                  stopBatchPolling();
+                  setCredTokenResult(null);
+                  setCredTokenRefreshProgress(null);
                 }}
               >
                 继续导入新一批

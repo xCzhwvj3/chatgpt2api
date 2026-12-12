@@ -29,6 +29,7 @@ from services.cpa_service import cpa_config, cpa_import_service, list_remote_fil
 from services.oauth_login_service import (
     OAuthLoginError,
     oauth_login_service,
+    parse_credential_token_lines,
     parse_credentials_text,
 )
 from services.sub2api_service import (
@@ -127,6 +128,42 @@ class OAuthLoginFinishRequest(BaseModel):
 
 
 _MAX_OAUTH_BATCH_FILE_BYTES = 2 * 1024 * 1024
+_MAX_CREDENTIAL_TOKEN_BATCH_FILE_BYTES = 10 * 1024 * 1024
+
+
+async def _read_uploaded_text_payload(request: Request, max_bytes: int) -> str:
+    content_type = (request.headers.get("content-type") or "").lower()
+    text_chunks: list[str] = []
+    limit_mb = max(1, max_bytes // (1024 * 1024))
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        uploaded = form.get("file")
+        if isinstance(uploaded, StarletteUploadFile):
+            raw_bytes = await uploaded.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                raise HTTPException(status_code=400, detail={"error": f"上传文件不能超过 {limit_mb}MB"})
+            try:
+                text_chunks.append(raw_bytes.decode("utf-8-sig"))
+            except UnicodeDecodeError as exc:
+                raise HTTPException(status_code=400, detail={"error": "凭证文件必须为 UTF-8 文本格式"}) from exc
+        raw_content = form.get("content")
+        if isinstance(raw_content, str) and raw_content.strip():
+            text_chunks.append(raw_content)
+    else:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail={"error": "请求体需为 JSON 或 multipart/form-data"}) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail={"error": "无效的请求体格式"})
+        raw_content = str(body.get("content") or "")
+        if len(raw_content.encode("utf-8")) > max_bytes:
+            raise HTTPException(status_code=400, detail={"error": f"提交内容不能超过 {limit_mb}MB"})
+        if raw_content.strip():
+            text_chunks.append(raw_content)
+
+    return "\n".join(text_chunks).strip()
 
 
 def _account_payload_token(item: dict[str, Any]) -> str:
@@ -413,37 +450,7 @@ def create_router() -> APIRouter:
     ):
         """接收凭证文件上传或文本粘贴（邮箱----密码----2FA密钥），启动后台批量 OAuth 登录任务。"""
         require_admin(authorization)
-        content_type = (request.headers.get("content-type") or "").lower()
-        text_chunks: list[str] = []
-
-        if "multipart/form-data" in content_type:
-            form = await request.form()
-            uploaded = form.get("file")
-            if isinstance(uploaded, StarletteUploadFile):
-                raw_bytes = await uploaded.read(_MAX_OAUTH_BATCH_FILE_BYTES + 1)
-                if len(raw_bytes) > _MAX_OAUTH_BATCH_FILE_BYTES:
-                    raise HTTPException(status_code=400, detail={"error": "上传文件不能超过 2MB"})
-                try:
-                    text_chunks.append(raw_bytes.decode("utf-8-sig"))
-                except UnicodeDecodeError as exc:
-                    raise HTTPException(status_code=400, detail={"error": "凭证文件必须为 UTF-8 文本格式"}) from exc
-            raw_content = form.get("content")
-            if isinstance(raw_content, str) and raw_content.strip():
-                text_chunks.append(raw_content)
-        else:
-            try:
-                body = await request.json()
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail={"error": "请求体需为 JSON 或 multipart/form-data"}) from exc
-            if not isinstance(body, dict):
-                raise HTTPException(status_code=400, detail={"error": "无效的请求体格式"})
-            raw_content = str(body.get("content") or "")
-            if len(raw_content.encode("utf-8")) > _MAX_OAUTH_BATCH_FILE_BYTES:
-                raise HTTPException(status_code=400, detail={"error": "提交内容不能超过 2MB"})
-            if raw_content.strip():
-                text_chunks.append(raw_content)
-
-        merged_text = "\n".join(text_chunks).strip()
+        merged_text = await _read_uploaded_text_payload(request, _MAX_OAUTH_BATCH_FILE_BYTES)
         if not merged_text:
             raise HTTPException(status_code=400, detail={"error": "请上传凭证文件或填写账号列表"})
 
@@ -463,6 +470,50 @@ def create_router() -> APIRouter:
             )
         except OAuthLoginError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post("/api/accounts/credentials/batch-import")
+    async def import_account_credentials_batch(
+            request: Request,
+            authorization: str | None = Header(default=None),
+    ):
+        """批量导入四列凭证文件或文本（账号----密码----2FA密钥----Access Token），完整持久化全部字段并异步刷新配额。"""
+        require_admin(authorization)
+        merged_text = await _read_uploaded_text_payload(request, _MAX_CREDENTIAL_TOKEN_BATCH_FILE_BYTES)
+        if not merged_text:
+            raise HTTPException(status_code=400, detail={"error": "请上传账号凭证文件或填写账号列表"})
+
+        records, parse_errors = parse_credential_token_lines(merged_text)
+        if not records:
+            first_err = parse_errors[0]["error"] if parse_errors else "格式无效"
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"未解析到有效账号（共 {len(parse_errors)} 行格式异常，例如：{first_err}）"},
+            )
+
+        add_result = await run_in_threadpool(account_service.add_account_items, records)
+        tokens = _unique_tokens([_account_payload_token(item) for item in records])
+        progress_id: str | None = None
+        if tokens:
+            progress_id = str(uuid.uuid4())
+            account_service.init_refresh_progress(progress_id, len(tokens))
+
+            async def _do_refresh():
+                try:
+                    await run_in_threadpool(account_service.refresh_accounts, tokens, progress_id, True)
+                except Exception as exc:
+                    account_service.finish_refresh_progress(progress_id, error=str(exc))
+
+            asyncio.create_task(_do_refresh())
+
+        return {
+            "total": len(records),
+            "added": int(add_result.get("added") or 0),
+            "updated": int(add_result.get("updated") or 0),
+            "skipped": int(add_result.get("skipped") or 0),
+            "parse_errors": parse_errors,
+            "progress_id": progress_id,
+            "items": add_result.get("items", []),
+        }
 
     @router.get("/api/accounts/oauth/batch-import/{job_id}")
     def get_oauth_batch_import_job(

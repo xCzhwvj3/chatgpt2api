@@ -162,6 +162,105 @@ def parse_credentials_text(raw_text: str) -> tuple[list[OAuthCredential], list[d
     return credentials, parse_errors
 
 
+def _is_credential_token_header_row(parts: list[str]) -> bool:
+    if len(parts) < 4:
+        return False
+    col0 = parts[0].strip().lower()
+    col1 = parts[1].strip().lower()
+    return col0 in {"account", "email", "账号", "邮箱"} and col1 in {"password", "pwd", "pass", "密码"}
+
+
+def _is_valid_access_token_value(token: str) -> bool:
+    if len(token) < 20:
+        return False
+    return all(33 <= ord(ch) <= 126 for ch in token)
+
+
+def parse_credential_token_lines(raw_text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """解析四列批量导入文本（account----password----otp----access_token，兼容逗号/制表符分隔）。
+
+    返回可直接交给 account_service.add_account_items 的账号字典列表（完整保留 email/password/totp_secret/access_token）
+    以及被忽略的格式异常/重复行信息。
+    """
+    text = str(raw_text or "").lstrip("\ufeff")
+    records: list[dict[str, Any]] = []
+    parse_errors: list[dict[str, Any]] = []
+    seen_emails: set[str] = set()
+    seen_tokens: set[str] = set()
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        if "----" in line:
+            parts = [part.strip() for part in line.split("----")]
+        elif "\t" in line:
+            parts = [part.strip() for part in line.split("\t")]
+        elif "," in line:
+            parts = [part.strip() for part in line.split(",")]
+        else:
+            parse_errors.append({
+                "line": line_no,
+                "email": "",
+                "error": "格式错误，请使用 账号----密码----2FA密钥----Access Token（也支持逗号或制表符分隔）",
+            })
+            continue
+
+        if _is_credential_token_header_row(parts):
+            continue
+
+        if len(parts) < 4:
+            parse_errors.append({
+                "line": line_no,
+                "email": parts[0][:80] if parts else "",
+                "error": "列数不足，需要 账号、密码、2FA密钥、Access Token 共 4 列",
+            })
+            continue
+
+        account, password, raw_otp, access_token = parts[0], parts[1], parts[2], parts[3]
+
+        local_part, sep, domain_part = account.partition("@")
+        if not account or not sep or not local_part or not domain_part or any(ch.isspace() for ch in account):
+            parse_errors.append({"line": line_no, "email": account[:80], "error": "账号邮箱格式无效"})
+            continue
+
+        if not password:
+            parse_errors.append({"line": line_no, "email": account, "error": "缺少密码"})
+            continue
+
+        if not _is_valid_access_token_value(access_token):
+            parse_errors.append({"line": line_no, "email": account, "error": "Access Token 格式无效"})
+            continue
+
+        try:
+            totp_secret = _normalize_totp_secret(raw_otp) if raw_otp else ""
+        except OAuthLoginError as exc:
+            parse_errors.append({"line": line_no, "email": account, "error": str(exc)})
+            continue
+
+        email_key = account.lower()
+        if email_key in seen_emails:
+            parse_errors.append({"line": line_no, "email": account, "error": "重复账号邮箱，已忽略该行"})
+            continue
+        if access_token in seen_tokens:
+            parse_errors.append({"line": line_no, "email": account, "error": "重复 Access Token，已忽略该行"})
+            continue
+
+        seen_emails.add(email_key)
+        seen_tokens.add(access_token)
+        item: dict[str, Any] = {
+            "access_token": access_token,
+            "email": account,
+            "password": password,
+        }
+        if totp_secret:
+            item["totp_secret"] = totp_secret
+        records.append(item)
+
+    return records, parse_errors
+
+
 def _parse_json_safe(response: Any) -> dict[str, Any]:
     text = getattr(response, "text", "") or ""
     if not text:

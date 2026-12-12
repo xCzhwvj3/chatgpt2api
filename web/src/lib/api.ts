@@ -428,6 +428,34 @@ export async function fetchOAuthBatchImportJob(jobId: string) {
   return httpRequest<OAuthBatchImportJob>(`/api/accounts/oauth/batch-import/${jobId}`);
 }
 
+export type CredentialTokenBatchImportResponse = {
+  total: number;
+  added: number;
+  updated: number;
+  skipped: number;
+  parse_errors: OAuthBatchImportParseError[];
+  progress_id?: string | null;
+  items: Account[];
+};
+
+export async function importCredentialTokenBatch(payload: { file?: File | null; content?: string }) {
+  if (payload.file) {
+    const formData = new FormData();
+    formData.append("file", payload.file);
+    if (payload.content?.trim()) {
+      formData.append("content", payload.content);
+    }
+    return httpRequest<CredentialTokenBatchImportResponse>("/api/accounts/credentials/batch-import", {
+      method: "POST",
+      body: formData,
+    });
+  }
+  return httpRequest<CredentialTokenBatchImportResponse>("/api/accounts/credentials/batch-import", {
+    method: "POST",
+    body: { content: payload.content ?? "" },
+  });
+}
+
 export async function deleteAccounts(tokens: string[]) {
   return httpRequest<AccountMutationResponse>("/api/accounts", {
     method: "DELETE",

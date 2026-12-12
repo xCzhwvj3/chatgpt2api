@@ -242,6 +242,7 @@ function AccountsPageContent() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
   const [isRelogining, setIsRelogining] = useState(false);
+  const [reloginingTokens, setReloginingTokens] = useState<Set<string>>(new Set());
   const [progress, setProgress] = useState<{
     visible: boolean;
     current: number;
@@ -583,110 +584,128 @@ function AccountsPageContent() {
     });
   };
 
-  const handleReLogin = async (accessTokens: string[]) => {
+  const handleReLogin = async (accessTokens: string[], options?: { onlyAbnormal?: boolean }) => {
+    const onlyAbnormal = options?.onlyAbnormal ?? true;
     if (accessTokens.length === 0) {
-      toast.error("请先选择要恢复的账户");
+      toast.error(onlyAbnormal ? "请先选择要恢复的账户" : "请先选择要重新登录的账户");
       return;
     }
 
-    // 只处理异常账号，过滤非异常账号
-    const abnormalTokens = accessTokens.filter((token) => {
-      const account = accounts.find((a) => a.access_token === token);
-      return account?.status === "异常";
-    });
+    const targetTokens = onlyAbnormal
+      ? accessTokens.filter((token) => {
+          const account = accounts.find((a) => a.access_token === token);
+          return account?.status === "异常";
+        })
+      : accessTokens;
 
-    if (abnormalTokens.length === 0) {
+    if (targetTokens.length === 0) {
       toast.error("选中账号中没有异常账号");
       return;
     }
 
-    if (abnormalTokens.length < accessTokens.length) {
-      toast.info(`已过滤 ${accessTokens.length - abnormalTokens.length} 个非异常账号`);
+    if (onlyAbnormal && targetTokens.length < accessTokens.length) {
+      toast.info(`已过滤 ${accessTokens.length - targetTokens.length} 个非异常账号`);
+    }
+
+    const targetAccounts = targetTokens
+      .map((token) => accounts.find((a) => a.access_token === token))
+      .filter((item): item is Account => Boolean(item));
+    const singleAccount = targetTokens.length === 1 ? targetAccounts[0] : undefined;
+    if (singleAccount && singleAccount.has_password === false) {
+      toast.error("该账号未保存密码，无法重新登录");
+      return;
     }
 
     setIsRelogining(true);
+    setReloginingTokens(new Set(targetTokens));
 
-    // 计算非选中账号的基数（统计卡片联动用）
-    const selectedTokenSet = new Set(abnormalTokens);
+    // 计算选中账号外的基数与各目标原始状态（用于统计卡片实时联动）
+    const selectedTokenSet = new Set(targetTokens);
     const baseAccountsList = accounts.filter((a) => !selectedTokenSet.has(a.access_token));
     const baseActive = baseAccountsList.filter((a) => a.status === "正常").length;
     const baseLimited = baseAccountsList.filter((a) => a.status === "限流").length;
     const baseAbnormal = baseAccountsList.filter((a) => a.status === "异常").length;
     const baseDisabled = baseAccountsList.filter((a) => a.status === "禁用").length;
 
-    // 显示进度条（真实进度）
-    const total = abnormalTokens.length;
-    setProgress({ visible: true, current: 0, total, message: "正在尝试恢复异常账号...", email: "" });
+    const total = targetTokens.length;
+    const actionLabel = onlyAbnormal ? "恢复异常账号" : "重新登录";
+    setProgress({
+      visible: true,
+      current: 0,
+      total,
+      message: `正在${actionLabel}...`,
+      email: singleAccount?.email ?? "",
+    });
 
     try {
-      const { progress_id } = await reLoginAccounts(abnormalTokens);
+      const { progress_id } = await reLoginAccounts(targetTokens);
 
-      // 轮询进度到完成
-      await new Promise<void>((resolve, reject) => {
-        const pollTimer = setInterval(async () => {
-          try {
-            const p = await fetchReLoginProgress(progress_id);
-            if (p.done) {
-              clearInterval(pollTimer);
-              if (p.error) {
-                reject(new Error(p.error));
-                return;
-              }
-              setProgress((prev) => ({ ...prev, current: prev.total, message: "恢复流程已完成" }));
-              setRefreshSummary(null);
-              resolve();
-            } else {
-              // 实时更新进度
+      // 轮询进度到完成并获取最终逐条结果
+      const finalResults = await new Promise<Array<{ token: string; status: string; error?: string | null }>>(
+        (resolve, reject) => {
+          const pollTimer = setInterval(async () => {
+            try {
+              const p = await fetchReLoginProgress(progress_id);
               const results = p.results ?? [];
-              // 找到最新一条有错误的结果
-              const lastErrorResult = [...results].reverse().find((r) => r.error);
-              const emailHint = lastErrorResult
-                ? `失败: ${lastErrorResult.token} ${lastErrorResult.error ?? ""}`
-                : `已处理 ${p.processed}/${p.total}`;
-              setProgress((prev) => ({
-                ...prev,
-                current: p.processed,
-                email: emailHint,
-                message: "正在尝试恢复异常账号...",
-              }));
-
-              // 实时更新统计卡片：基数 + 已处理的恢复结果
-              let runningTotal = accounts.length;
-              let runningActive = baseActive;
-              let runningAbnormal = baseAbnormal;
-              let runningDisabled = baseDisabled;
-              for (const r of results) {
-                if (r.status === "成功") {
-                  runningActive += 1;
-                  runningAbnormal -= 1;
-                } else if (r.status === "已移除") {
-                  runningTotal -= 1;
-                  runningAbnormal -= 1;
-                } else if (r.status === "禁用") {
-                  runningDisabled += 1;
-                  runningAbnormal -= 1;
+              if (p.done) {
+                clearInterval(pollTimer);
+                if (p.error) {
+                  reject(new Error(p.error));
+                  return;
                 }
-                // "异常"或"跳过"：保持异常状态不变
-              }
-              setRefreshSummary({
-                total: runningTotal,
-                active: runningActive,
-                limited: baseLimited,
-                abnormal: runningAbnormal,
-                disabled: runningDisabled,
-                quota: summary.quota,
-                uploadQuota: summary.uploadQuota,
-              });
-            }
-          } catch (err) {
-            clearInterval(pollTimer);
-            reject(err);
-          }
-        }, 300);
-      });
+                setProgress((prev) => ({ ...prev, current: prev.total, message: `${actionLabel}已完成` }));
+                setRefreshSummary(null);
+                resolve(results);
+              } else {
+                const lastErrorResult = [...results].reverse().find((r) => r.error);
+                const emailHint = lastErrorResult
+                  ? `失败: ${lastErrorResult.token} ${lastErrorResult.error ?? ""}`
+                  : singleAccount?.email || `已处理 ${p.processed}/${p.total}`;
+                setProgress((prev) => ({
+                  ...prev,
+                  current: p.processed,
+                  email: emailHint,
+                  message: `正在${actionLabel}...`,
+                }));
 
-      // 等待后台线程完成，再拉取最新数据
-      await new Promise<void>((resolve) => setTimeout(resolve, 500));
+                if (onlyAbnormal) {
+                  let runningTotal = accounts.length;
+                  let runningActive = baseActive;
+                  let runningAbnormal = baseAbnormal + total;
+                  let runningDisabled = baseDisabled;
+                  for (const r of results) {
+                    if (r.status === "成功") {
+                      runningActive += 1;
+                      runningAbnormal = Math.max(0, runningAbnormal - 1);
+                    } else if (r.status === "已移除") {
+                      runningTotal = Math.max(0, runningTotal - 1);
+                      runningAbnormal = Math.max(0, runningAbnormal - 1);
+                    } else if (r.status === "禁用") {
+                      runningDisabled += 1;
+                      runningAbnormal = Math.max(0, runningAbnormal - 1);
+                    }
+                  }
+                  setRefreshSummary({
+                    total: runningTotal,
+                    active: runningActive,
+                    limited: baseLimited,
+                    abnormal: runningAbnormal,
+                    disabled: runningDisabled,
+                    quota: summary.quota,
+                    uploadQuota: summary.uploadQuota,
+                  });
+                }
+              }
+            } catch (err) {
+              clearInterval(pollTimer);
+              reject(err);
+            }
+          }, 300);
+        },
+      );
+
+      // 等待后台线程落盘完成，再拉取最新数据
+      await new Promise<void>((resolve) => setTimeout(resolve, 400));
       try {
         const freshData = await fetchAccounts();
         setAccounts(freshData.items);
@@ -697,12 +716,34 @@ function AccountsPageContent() {
         visible: true,
         current: total,
         total,
-        message: "恢复完成",
+        message: `${actionLabel}完成`,
         email: "",
       });
       setTimeout(() => setProgress({ visible: false, current: 0, total: 0, message: "", email: "" }), 800);
 
-      toast.success(`恢复流程已全部完成`);
+      if (total === 1 && finalResults.length > 0) {
+        const singleRes = finalResults[0];
+        if (singleRes.status === "成功") {
+          toast.success("重新登录成功，已刷新账号信息与额度");
+        } else if (singleRes.status === "已移除") {
+          toast.error(singleRes.error ? `账号已被禁用并移除：${singleRes.error}` : "账号已被禁用并自动移除");
+        } else {
+          toast.error(singleRes.error ? `重新登录失败：${singleRes.error}` : `重新登录未完成（${singleRes.status}）`);
+        }
+      } else {
+        const okCount = finalResults.filter((r) => r.status === "成功").length;
+        const removedCount = finalResults.filter((r) => r.status === "已移除").length;
+        const failCount = finalResults.length - okCount - removedCount;
+        if (finalResults.length === 0) {
+          toast.success(`${actionLabel}流程已完成`);
+        } else if (failCount === 0 && removedCount === 0) {
+          toast.success(`${actionLabel}完成：成功 ${okCount} 个`);
+        } else {
+          toast.info(
+            `${actionLabel}完成：成功 ${okCount} 个${removedCount > 0 ? `，已移除 ${removedCount} 个` : ""}${failCount > 0 ? `，跳过/失败 ${failCount} 个` : ""}`,
+          );
+        }
+      }
     } catch (error) {
       setProgress({ visible: false, current: 0, total: 0, message: "", email: "" });
       setRefreshSummary(null);
@@ -710,6 +751,7 @@ function AccountsPageContent() {
       toast.error(message);
     } finally {
       setIsRelogining(false);
+      setReloginingTokens(new Set());
     }
   };
 
@@ -1121,7 +1163,7 @@ function AccountsPageContent() {
                     <th className="w-18 px-4 py-3">在途</th>
                     <th className="w-18 px-4 py-3">成功</th>
                     <th className="w-18 px-4 py-3">失败</th>
-                    <th className="w-24 px-4 py-3">操作</th>
+                    <th className="w-32 px-4 py-3">操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1333,6 +1375,8 @@ function AccountsPageContent() {
                               className="rounded-lg p-2 transition hover:bg-stone-100 hover:text-stone-700"
                               onClick={() => openEditDialog(account)}
                               disabled={isUpdating}
+                              title="编辑账号"
+                              aria-label="编辑账号"
                             >
                               <Pencil className="size-4" />
                             </button>
@@ -1341,14 +1385,36 @@ function AccountsPageContent() {
                               className="rounded-lg p-2 transition hover:bg-stone-100 hover:text-stone-700"
                               onClick={() => void handleRefreshAccounts([account.access_token])}
                               disabled={isRefreshing || refreshingTokens.has(account.access_token)}
+                              title="刷新账号信息与额度"
+                              aria-label="刷新账号信息与额度"
                             >
                               <RefreshCw className={cn("size-4", (isRefreshing || refreshingTokens.has(account.access_token)) ? "animate-spin" : "")} />
+                            </button>
+                            <button
+                              type="button"
+                              className="rounded-lg p-2 transition hover:bg-amber-50 hover:text-amber-600 disabled:cursor-not-allowed disabled:opacity-40"
+                              onClick={() => void handleReLogin([account.access_token], { onlyAbnormal: false })}
+                              disabled={isRelogining || reloginingTokens.has(account.access_token) || account.has_password === false}
+                              title={
+                                account.has_password === false
+                                  ? "该账号未保存密码，无法重新登录"
+                                  : "重新登录（通过密码 + 2FA 刷新会话）"
+                              }
+                              aria-label="重新登录"
+                            >
+                              {reloginingTokens.has(account.access_token) ? (
+                                <LoaderCircle className="size-4 animate-spin text-amber-600" />
+                              ) : (
+                                <LogIn className="size-4" />
+                              )}
                             </button>
                             <button
                               type="button"
                               className="rounded-lg p-2 transition hover:bg-rose-50 hover:text-rose-500"
                               onClick={() => void handleDeleteTokens([account.access_token])}
                               disabled={isDeleting}
+                              title="删除账号"
+                              aria-label="删除账号"
                             >
                               <Trash2 className="size-4" />
                             </button>

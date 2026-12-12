@@ -43,6 +43,8 @@ export type Account = {
   image_inflight?: number;
   last_used_at?: string | null;
   proxy?: string | null;
+  has_password?: boolean;
+  has_totp?: boolean;
 };
 
 export type AccountImportPayload = {

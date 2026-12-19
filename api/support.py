@@ -126,6 +126,15 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
                     result = account_service.keepalive_refresh_tokens(keepalive_tokens)
                     if result.get("errors"):
                         print(f"[account-watcher] keepalive errors: {result['errors']}")
+                relogin_summary = account_service.enqueue_expiring_relogin_accounts()
+                if any(relogin_summary.values()):
+                    print(
+                        "[account-watcher] queued accounts without refresh_token: "
+                        f"expired={relogin_summary['queued_expired']}, "
+                        f"removed={relogin_summary['removed_expired']}, "
+                        f"expiring={relogin_summary['queued_expiring']}, "
+                        f"proactive={relogin_summary['queued_proactive']}"
+                    )
             except Exception as exc:
                 print(f"[account-watcher] fail {exc}")
             # 每轮动态读取巡检间隔，后台改配置后下一轮自动生效

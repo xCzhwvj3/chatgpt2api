@@ -48,7 +48,11 @@ class AccountService:
     _WATCHER_REFRESH_MAX_CONCURRENCY = 2
     _WATCHER_LIMITED_BATCH_SIZE = 10
     _WATCHER_EXPIRING_TOKEN_BATCH_SIZE = 10
+    _WATCHER_EXPIRING_RELOGIN_BATCH_SIZE = 10
+    _WATCHER_EXPIRING_RELOGIN_QUEUE_LIMIT = 10
+    _WATCHER_PROACTIVE_UPGRADE_BATCH_SIZE = 2
     _WATCHER_LIMITED_NO_RESET_REPROBE_SECONDS = 60 * 60
+    _TEXT_FAIL_COOLDOWN_SECONDS = 30.0
     # 命中这些错误说明旧会话或 refresh_token 已被上游吊销，需回退走标准 OAuth 重登换新会话
     _OAUTH_RELOGIN_TRIGGER_KEYWORDS = (
         "refresh_token_invalidated",
@@ -90,6 +94,8 @@ class AccountService:
         self._image_inflight: dict[str, int] = {}
         self._image_cooldown_until: dict[str, float] = {}
         self._image_consecutive_fails: dict[str, int] = {}
+        self._text_cooldown_until: dict[str, float] = {}
+        self._text_consecutive_fails: dict[str, int] = {}
         self._last_text_used_flush: dict[str, float] = {}
         self._watcher_limited_probe_at: dict[str, float] = {}
         self._token_aliases: dict[str, str] = {}
@@ -569,6 +575,8 @@ class AccountService:
             return False
         if account.get("status") in {"禁用", "异常"} or account.get("needs_relogin"):
             return False
+        if cls._is_unrefreshable_expired_account(account):
+            return False
         if not cls._is_text_available(account, now):
             return False
         return cls._has_enough_upload_quota(account, required_upload_quota, now)
@@ -592,6 +600,8 @@ class AccountService:
         if not isinstance(account, dict):
             return False
         if account.get("status") in {"禁用", "异常"} or account.get("needs_relogin"):
+            return False
+        if cls._is_unrefreshable_expired_account(account):
             return False
         if cls._effective_image_quota(account, now) <= 0:
             return False
@@ -775,6 +785,22 @@ class AccountService:
             return True
         remaining = cls._token_expires_in(access_token)
         return remaining is not None and remaining <= cls._ACCESS_TOKEN_REFRESH_SKEW_SECONDS
+
+    @classmethod
+    def _is_token_locally_expired(cls, access_token: str) -> bool:
+        remaining = cls._token_expires_in(access_token)
+        return remaining is not None and remaining <= 0
+
+    @classmethod
+    def _is_unrefreshable_expired_account(cls, account: dict) -> bool:
+        if not isinstance(account, dict):
+            return False
+        token = str(account.get("access_token") or "").strip()
+        if not token:
+            return False
+        if str(account.get("refresh_token") or "").strip():
+            return False
+        return cls._is_token_locally_expired(token)
 
     @classmethod
     def _token_issued_at(cls, access_token: str) -> datetime | None:
@@ -983,6 +1009,18 @@ class AccountService:
                 old_fails,
                 int(self._image_consecutive_fails.get(new_token, 0)),
             )
+        old_text_cooldown = float(self._text_cooldown_until.pop(old_token, 0.0))
+        if old_text_cooldown and not clear_penalties:
+            self._text_cooldown_until[new_token] = max(
+                old_text_cooldown,
+                float(self._text_cooldown_until.get(new_token, 0.0)),
+            )
+        old_text_fails = int(self._text_consecutive_fails.pop(old_token, 0))
+        if old_text_fails and not clear_penalties:
+            self._text_consecutive_fails[new_token] = max(
+                old_text_fails,
+                int(self._text_consecutive_fails.get(new_token, 0)),
+            )
         old_flush = self._last_text_used_flush.pop(old_token, 0.0)
         if old_flush:
             self._last_text_used_flush[new_token] = max(
@@ -1054,6 +1092,8 @@ class AccountService:
             elif restore_abnormal:
                 self._image_cooldown_until.pop(new_token, None)
                 self._image_consecutive_fails.pop(new_token, None)
+                self._text_cooldown_until.pop(new_token, None)
+                self._text_consecutive_fails.pop(new_token, None)
             self._accounts[new_token] = account
             self._check_account_alert_locked()
             self._image_slot_condition.notify_all()
@@ -1276,13 +1316,14 @@ class AccountService:
             if not initial_account:
                 return access_token
             active_token = str(initial_account.get("access_token") or initial_token or access_token)
+            is_locally_expired = self._is_token_locally_expired(active_token)
             if not self._token_needs_refresh(active_token, force=force):
                 return active_token
             has_refresh_token = bool(str(initial_account.get("refresh_token") or "").strip())
             has_oauth_creds = self._has_oauth_relogin_credentials(initial_account)
-            if not has_refresh_token and not (force and has_oauth_creds):
+            if not has_refresh_token and not ((force and has_oauth_creds) or is_locally_expired):
                 return active_token
-            if not force and self._recent_token_refresh_error(initial_account):
+            if not force and has_refresh_token and self._recent_token_refresh_error(initial_account):
                 return active_token
             account_lock = self._token_refresh_locks.setdefault(active_token, Lock())
 
@@ -1297,13 +1338,16 @@ class AccountService:
                 return current_token
             refresh_token = str(account.get("refresh_token") or "").strip()
             if not refresh_token:
-                if force and self._has_oauth_relogin_credentials(account):
+                token_expired = self._is_token_locally_expired(current_token)
+                if (force or token_expired) and self._has_oauth_relogin_credentials(account):
                     self.mark_account_needs_relogin(
                         current_token,
                         event,
-                        reason="missing refresh_token",
+                        reason="access_token expired without refresh_token" if token_expired else "missing refresh_token",
                         force_oauth=True,
                     )
+                elif token_expired:
+                    self.remove_invalid_token(current_token, event)
                 return current_token
             if not force and self._recent_token_refresh_error(account):
                 return current_token
@@ -1595,6 +1639,113 @@ class AccountService:
             "errors": errors,
         }
 
+    def _handle_expired_without_refresh_tokens(self, tokens: list[str], event: str) -> tuple[int, int]:
+        """对缺少 refresh_token 且本地 JWT 已过期的账号触发后台 OAuth 重登或移除。"""
+        queued = 0
+        removed = 0
+        for raw_token in list(dict.fromkeys(t for t in tokens if t)):
+            resolved, account = self._get_account_for_token(raw_token)
+            if not account:
+                continue
+            if account.get("status") in {"禁用", "异常"} or account.get("needs_relogin"):
+                continue
+            if not self._is_unrefreshable_expired_account(account):
+                continue
+            current_token = str(account.get("access_token") or resolved or raw_token)
+            if self._has_oauth_relogin_credentials(account):
+                if self.mark_account_needs_relogin(
+                    current_token,
+                    event,
+                    reason="access_token expired without refresh_token",
+                    force_oauth=True,
+                ):
+                    queued += 1
+            else:
+                self.remove_invalid_token(current_token, event)
+                removed += 1
+        return queued, removed
+
+    def enqueue_expiring_relogin_accounts(self) -> dict[str, int]:
+        """巡检无 refresh_token 的账号：已过期立即隔离重登；临期 24h 内背压分批重登；队列空闲时低速预升级。"""
+        mono_now = time.monotonic()
+        expired_tokens: list[str] = []
+        expiring_candidates: list[tuple[int, str]] = []
+        proactive_candidates: list[tuple[int, str]] = []
+        with self._lock:
+            global_cooldown_active = mono_now < self._oauth_relogin_global_cooldown_until
+            pending_relogin_count = sum(
+                1
+                for account in self._accounts.values()
+                if account.get("needs_relogin") and account.get("status") != "禁用"
+            )
+            for account in self._accounts.values():
+                if account.get("status") in {"禁用", "异常"} or account.get("needs_relogin"):
+                    continue
+                if str(account.get("refresh_token") or "").strip():
+                    continue
+                token = str(account.get("access_token") or "").strip()
+                if not token:
+                    continue
+                remaining = self._token_expires_in(token)
+                has_oauth_creds = self._has_oauth_relogin_credentials(account)
+                if remaining is not None and remaining <= 0:
+                    expired_tokens.append(token)
+                    continue
+                if not has_oauth_creds or self._recent_oauth_relogin_error(account):
+                    continue
+                if remaining is not None and remaining <= self._ACCESS_TOKEN_REFRESH_SKEW_SECONDS:
+                    expiring_candidates.append((remaining, token))
+                else:
+                    sort_remaining = remaining if remaining is not None else (1 << 60)
+                    proactive_candidates.append((sort_remaining, token))
+
+        queued_expired, removed_expired = self._handle_expired_without_refresh_tokens(
+            expired_tokens,
+            "watcher:expired_without_refresh_token",
+        )
+
+        queued_expiring = 0
+        queued_proactive = 0
+        effective_pending = pending_relogin_count + queued_expired
+        if not global_cooldown_active:
+            if expiring_candidates and effective_pending < self._WATCHER_EXPIRING_RELOGIN_QUEUE_LIMIT:
+                expiring_candidates.sort(key=lambda item: item[0])
+                slots = min(
+                    self._WATCHER_EXPIRING_RELOGIN_BATCH_SIZE,
+                    self._WATCHER_EXPIRING_RELOGIN_QUEUE_LIMIT - effective_pending,
+                )
+                for _, token in expiring_candidates[:slots]:
+                    if self.mark_account_needs_relogin(
+                        token,
+                        "watcher:expiring_without_refresh_token",
+                        reason="access_token expiring without refresh_token",
+                        force_oauth=True,
+                    ):
+                        queued_expiring += 1
+                        effective_pending += 1
+
+            if (
+                proactive_candidates
+                and effective_pending == 0
+                and self._WATCHER_PROACTIVE_UPGRADE_BATCH_SIZE > 0
+            ):
+                proactive_candidates.sort(key=lambda item: item[0])
+                for _, token in proactive_candidates[: self._WATCHER_PROACTIVE_UPGRADE_BATCH_SIZE]:
+                    if self.mark_account_needs_relogin(
+                        token,
+                        "watcher:proactive_oauth_upgrade",
+                        reason="proactive upgrade web account without refresh_token",
+                        force_oauth=True,
+                    ):
+                        queued_proactive += 1
+
+        return {
+            "queued_expired": queued_expired,
+            "removed_expired": removed_expired,
+            "queued_expiring": queued_expiring,
+            "queued_proactive": queued_proactive,
+        }
+
     def list_refresh_token_keepalive_tokens(self) -> list[str]:
         now = datetime.now(timezone.utc)
         due_items: list[tuple[datetime, str]] = []
@@ -1854,8 +2005,21 @@ class AccountService:
     ) -> str:
         excluded = set(excluded_tokens or set())
         now = datetime.now(timezone.utc)
+        mono_now = time.monotonic()
+        expired_to_recover: list[str] = []
+        selected_token = ""
         for _ in range(5):
             with self._lock:
+                if not expired_to_recover:
+                    for account in self._accounts.values():
+                        if account.get("status") in {"禁用", "异常"} or account.get("needs_relogin"):
+                            continue
+                        if self._is_unrefreshable_expired_account(account):
+                            tok = str(account.get("access_token") or "").strip()
+                            if tok:
+                                expired_to_recover.append(tok)
+                                if len(expired_to_recover) >= 5:
+                                    break
                 if required_upload_quota > 0:
                     candidate_accounts = [
                         account
@@ -1865,9 +2029,21 @@ class AccountService:
                            and token not in excluded
                     ]
                     if not candidate_accounts:
-                        return ""
-                    candidate_accounts.sort(key=self._upload_quota_sort_key)
-                    access_token = str(candidate_accounts[0].get("access_token") or "")
+                        selected_token = ""
+                        break
+                    ready_accounts = [
+                        account
+                        for account in candidate_accounts
+                        if float(self._text_cooldown_until.get(account.get("access_token") or "", 0.0)) <= mono_now
+                    ]
+                    pool = ready_accounts or candidate_accounts
+                    pool.sort(
+                        key=lambda acc: (
+                            int(self._text_consecutive_fails.get(acc.get("access_token") or "", 0)),
+                            *self._upload_quota_sort_key(acc),
+                        )
+                    )
+                    access_token = str(pool[0].get("access_token") or "")
                 else:
                     candidates = [
                         token
@@ -1877,18 +2053,33 @@ class AccountService:
                            and token not in excluded
                     ]
                     if not candidates:
-                        return ""
-                    access_token = candidates[self._index % len(candidates)]
+                        selected_token = ""
+                        break
+                    ready_candidates = [
+                        tk for tk in candidates if float(self._text_cooldown_until.get(tk, 0.0)) <= mono_now
+                    ]
+                    active_candidates = ready_candidates or candidates
+                    healthy_candidates = [
+                        tk for tk in active_candidates if int(self._text_consecutive_fails.get(tk, 0)) == 0
+                    ]
+                    pool_tokens = healthy_candidates or active_candidates
+                    access_token = pool_tokens[self._index % len(pool_tokens)]
                     self._index += 1
             refreshed = self.refresh_access_token(access_token, event="get_text_access_token") or access_token
             latest = self.get_account(refreshed)
             if latest and latest.get("needs_relogin"):
-                # 预刷新发现会话吊销并已交由后台重登时，当前请求立刻改选其他健康账号
+                # 预刷新发现会话吊销/过期并已交由后台重登时，当前请求立刻改选其他健康账号
                 excluded.add(access_token)
                 excluded.add(refreshed)
                 continue
-            return refreshed
-        return ""
+            selected_token = refreshed
+            break
+        if expired_to_recover:
+            self._handle_expired_without_refresh_tokens(
+                expired_to_recover,
+                "get_text_access_token:expired_without_refresh_token",
+            )
+        return selected_token
 
     def get_access_token_by_email(self, email: str) -> str:
         """按邮箱查找原账号可用 token，供续轮询查询其所属 conversation_id。"""
@@ -1926,6 +2117,8 @@ class AccountService:
             if account is None:
                 return
             self._accounts[access_token] = account
+            self._text_consecutive_fails.pop(access_token, None)
+            self._text_cooldown_until.pop(access_token, None)
             # last_used_at 内存立即生效，持久化按单号 60 秒节流以消除高频对话写库风暴
             last_flush = float(self._last_text_used_flush.get(access_token, 0.0))
             if now_mono - last_flush >= 60.0:
@@ -1933,6 +2126,24 @@ class AccountService:
                 token_to_flush = access_token
         if token_to_flush:
             self._persist_upsert_tokens([token_to_flush])
+
+    def mark_text_failed(self, access_token: str, *, cooldown_secs: float | None = None) -> None:
+        """记录文本/带图对话账号失败并短暂冷却，避免低上传额度故障号因 best-fit 死锁。"""
+        if not access_token:
+            return
+        cool = self._TEXT_FAIL_COOLDOWN_SECONDS if cooldown_secs is None else max(0.0, float(cooldown_secs))
+        now_mono = time.monotonic()
+        with self._lock:
+            resolved = self._resolve_access_token_locked(access_token)
+            if resolved not in self._accounts:
+                return
+            fails = int(self._text_consecutive_fails.get(resolved, 0)) + 1
+            self._text_consecutive_fails[resolved] = fails
+            if cool > 0:
+                self._text_cooldown_until[resolved] = max(
+                    float(self._text_cooldown_until.get(resolved, 0.0)),
+                    now_mono + min(cool * fails, 300.0),
+                )
 
     def remove_invalid_token(self, access_token: str, event: str, quiet: bool = False) -> bool:
         if not config.auto_remove_invalid_accounts:
@@ -2300,6 +2511,8 @@ class AccountService:
                 self._image_inflight.pop(token, None)
                 self._image_cooldown_until.pop(token, None)
                 self._image_consecutive_fails.pop(token, None)
+                self._text_cooldown_until.pop(token, None)
+                self._text_consecutive_fails.pop(token, None)
                 self._last_text_used_flush.pop(token, None)
                 self._watcher_limited_probe_at.pop(token, None)
                 self._token_refresh_locks.pop(token, None)

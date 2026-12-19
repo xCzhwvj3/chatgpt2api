@@ -18,6 +18,7 @@ from services.openai_backend_api import (
     ImageContentPolicyError,
     ImagePollTimeoutError,
     ImageStreamHardTimeoutError,
+    InvalidAccessTokenError,
     OpenAIBackendAPI,
     TEXT_STREAM_TIMEOUT_SECS,
 )
@@ -85,13 +86,31 @@ def public_image_error_message(message: str) -> str:
     return text or "The image generation request failed. Please try again later."
 
 
-def is_token_invalid_error(message: str) -> bool:
-    text = str(message or "").lower()
+def is_token_invalid_error(error: BaseException | str) -> bool:
+    if isinstance(error, InvalidAccessTokenError):
+        return True
+    if isinstance(error, UpstreamHTTPError):
+        if error.status_code == 401:
+            return True
+        body_text = upstream_error_body_text(error).lower()
+        return (
+            "token_invalidated" in body_text
+            or "token_revoked" in body_text
+            or "token_expired" in body_text
+            or "authentication token has been invalidated" in body_text
+            or "authentication token is expired" in body_text
+            or "invalidated oauth token" in body_text
+        )
+    text = str(error or "").lower()
     return (
         "token_invalidated" in text
         or "token_revoked" in text
+        or "token_expired" in text
         or "authentication token has been invalidated" in text
+        or "authentication token is expired" in text
         or "invalidated oauth token" in text
+        or "status=401" in text
+        or "http 401" in text
     )
 
 
@@ -1198,7 +1217,7 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
                             attempted_tokens.discard(token)
                         _sleep_until_deadline(request_deadline, wait_secs)
                         continue
-                if token and not emitted and is_token_invalid_error(error_message):
+                if token and not emitted and is_token_invalid_error(exc):
                     # 401 不阻塞当前请求等待重登：立刻标记原账号交由后台任务处理，并切换其他健康账号重试
                     account_service.mark_account_needs_relogin(token, "text_stream", reason=error_message)
                     invalid_token_retries += 1
@@ -1216,6 +1235,8 @@ def stream_text_deltas(backend: OpenAIBackendAPI, request: ConversationRequest) 
                             token = next_token
                             continue
                     raise
+                if token and not emitted and not is_upstream_403_error(exc):
+                    account_service.mark_text_failed(token)
                 raise
             finally:
                 if active_backend is not None:
@@ -2107,7 +2128,7 @@ def _generate_single_image(
             concurrency_limited = not upload_limited and is_image_concurrency_error(exc)
             image_rate_limited = not upload_limited and not concurrency_limited and is_upstream_429_error(exc)
             forbidden_403 = is_upstream_403_error(exc)
-            invalid_token_401 = is_token_invalid_error(str(exc))
+            invalid_token_401 = is_token_invalid_error(exc)
             cooldown_secs = float(config.image_timeout_retry_secs) if (
                 isinstance(exc, ImageStreamHardTimeoutError)
                 or concurrency_limited
@@ -2201,7 +2222,7 @@ def _generate_single_image(
                     })
                     _sleep_until_deadline(request_deadline, wait_secs)
                     continue
-            if not emitted_for_token and is_token_invalid_error(last_error):
+            if not emitted_for_token and invalid_token_401:
                 # 401 不阻塞当前生图请求等待重登：立刻标记原账号交由后台任务处理，并切换其他健康账号重试
                 account_service.mark_account_needs_relogin(token, "image_stream", reason=last_error)
                 failed_tokens.add(token)

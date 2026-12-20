@@ -129,11 +129,27 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
                 relogin_summary = account_service.enqueue_expiring_relogin_accounts()
                 if any(relogin_summary.values()):
                     print(
-                        "[account-watcher] queued accounts without refresh_token: "
+                        "[account-watcher] queued expired accounts without refresh_token: "
                         f"expired={relogin_summary['queued_expired']}, "
-                        f"removed={relogin_summary['removed_expired']}, "
-                        f"expiring={relogin_summary['queued_expiring']}, "
-                        f"proactive={relogin_summary['queued_proactive']}"
+                        f"removed={relogin_summary['removed_expired']}"
+                    )
+                upgrade_summary = account_service.upgrade_web_accounts_without_refresh_token()
+                if any(upgrade_summary.values()):
+                    print(
+                        "[account-watcher] lossless web upgrade: "
+                        f"upgraded={upgrade_summary['upgraded']}, "
+                        f"failed={upgrade_summary['failed']}, "
+                        f"removed={upgrade_summary['removed']}, "
+                        f"skipped={upgrade_summary['skipped']}"
+                    )
+                abnormal_summary = account_service.recover_abnormal_accounts()
+                if any(abnormal_summary.values()):
+                    print(
+                        "[account-watcher] abnormal recovery: "
+                        f"probe={abnormal_summary['recovered_probe']}, "
+                        f"relogin={abnormal_summary['recovered_relogin']}, "
+                        f"removed={abnormal_summary['removed']}, "
+                        f"failed={abnormal_summary['failed']}"
                     )
             except Exception as exc:
                 print(f"[account-watcher] fail {exc}")

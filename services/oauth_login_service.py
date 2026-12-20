@@ -797,16 +797,21 @@ class OAuthLoginService:
                             status_code=int(getattr(mfa_resp, "status_code", 0) or 0),
                         )
                     next_url = _extract_callback_url(mfa_data)
-                elif page_type == "email_otp_verification":
+                    mfa_page_info = mfa_data.get("page")
+                    if isinstance(mfa_page_info, dict):
+                        page_type = str(mfa_page_info.get("type") or "").strip() or page_type
+
+                if page_type == "email_otp_verification":
                     raise OAuthLoginError(
                         "账号触发邮箱验证码校验，无法仅凭密码和 2FA 自动完成登录",
                         code="email_otp_verification",
                     )
 
                 # 4. 若 continue_url 是 auth.openai.com 的中间跳转地址，沿重定向拿到 callback URL
+                last_hop_status = 0
                 if next_url and not next_url.startswith(platform_oauth_redirect_uri) and "code=" not in next_url:
                     hop_url = urljoin(f"{auth_base}/", next_url)
-                    for _ in range(5):
+                    for _ in range(8):
                         if not hop_url.startswith(auth_base):
                             break
                         try:
@@ -818,20 +823,37 @@ class OAuthLoginService:
                             )
                         except Exception as exc:
                             raise OAuthLoginError(f"跟随授权跳转网络异常: {exc}", code="network_error") from exc
+                        last_hop_status = int(getattr(hop_resp, "status_code", 0) or 0)
                         location = str(hop_resp.headers.get("location") or "").strip()
                         if not location:
                             break
                         hop_url = urljoin(hop_url, location)
+                        next_url = hop_url
                         if hop_url.startswith(platform_oauth_redirect_uri) or "code=" in hop_url:
-                            next_url = hop_url
                             break
 
                 callback_url = next_url
+            else:
+                page_type = ""
+                last_hop_status = 0
 
             if not callback_url:
                 raise OAuthLoginError("登录后未返回 OAuth callback 地址")
 
-            code, returned_state = self._extract_code_from_callback(callback_url)
+            try:
+                code, returned_state = self._extract_code_from_callback(callback_url)
+            except OAuthLoginError as exc:
+                parsed_cb = urlparse(callback_url)
+                safe_target = f"{parsed_cb.netloc}{parsed_cb.path}" if parsed_cb.netloc else parsed_cb.path
+                details = []
+                if page_type:
+                    details.append(f"page={page_type}")
+                if safe_target:
+                    details.append(f"target={safe_target}")
+                if last_hop_status:
+                    details.append(f"http={last_hop_status}")
+                suffix = f" ({', '.join(details)})" if details else ""
+                raise OAuthLoginError(f"{exc}{suffix}", code=exc.code, status_code=exc.status_code) from exc
             if not code:
                 raise OAuthLoginError("callback 地址中未包含授权码 code")
             if returned_state and returned_state != state:

@@ -41,6 +41,10 @@ _TRANSIENT_RESET_FIELDS: dict[str, Any] = {
     "needs_relogin": False,
     "needs_relogin_at": None,
     "relogin_fail_count": 0,
+    "oauth_upgrade_fail_count": 0,
+    "oauth_upgrade_next_retry_at": None,
+    "abnormal_recovery_attempts": 0,
+    "last_abnormal_recovery_at": None,
 }
 
 

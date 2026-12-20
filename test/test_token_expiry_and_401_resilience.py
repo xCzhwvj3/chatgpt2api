@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("CHATGPT2API_AUTH_KEY", "test-auth")
 
 from services.account_service import AccountService
+from services.oauth_login_service import OAuthCredential, OAuthLoginError, OAuthLoginService
 from services.openai_backend_api import InvalidAccessTokenError
 from services.protocol.conversation import (
     ConversationRequest,
@@ -228,13 +230,13 @@ class AccountExpiryAndSchedulingTests(unittest.TestCase):
             # 临期但尚未过期的账号前台不立即踢出，交由后台巡检平滑处理
             self.assertFalse(service.get_account(tok_expiring_valid)["needs_relogin"])
 
-    def test_enqueue_expiring_relogin_accounts_backpressure_and_proactive_upgrade(self) -> None:
+    def test_enqueue_expiring_relogin_accounts_only_queues_expired_unrefreshable(self) -> None:
         now_ts = int(time.time())
         with tempfile.TemporaryDirectory() as tmp_dir:
             storage = JSONStorageBackend(Path(tmp_dir) / "accounts.json")
             service = AccountService(storage)
             items = [
-                # 2 个已过期有凭证 -> 应立即全部入队
+                # 2 个已过期有凭证 -> 应立即入队故障重登
                 {
                     "access_token": _make_jwt(now_ts - 100, sub=f"expired-ok-{i}"),
                     "email": f"exp_ok_{i}@example.com",
@@ -250,19 +252,10 @@ class AccountExpiryAndSchedulingTests(unittest.TestCase):
                     "status": "正常",
                 }
             ] + [
-                # 15 个 12h 内临期有凭证 -> 受队列上限 10 背压，本轮应只入队 8 个（2 + 8 = 10）
+                # 5 个未过期临期有凭证 -> 不应再被塞进 needs_relogin（交由无损预升级通道）
                 {
                     "access_token": _make_jwt(now_ts + 3600 + i * 60, sub=f"expiring-{i}"),
                     "email": f"expiring_{i}@example.com",
-                    "password": "secret",
-                    "status": "正常",
-                }
-                for i in range(15)
-            ] + [
-                # 5 个远期无 refresh_token web 号 -> 队列非空时本轮不应入队
-                {
-                    "access_token": _make_jwt(now_ts + 6 * 86400 + i * 60, sub=f"future-{i}"),
-                    "email": f"future_{i}@example.com",
                     "password": "secret",
                     "status": "正常",
                 }
@@ -274,45 +267,247 @@ class AccountExpiryAndSchedulingTests(unittest.TestCase):
                 patch("services.account_service.log_service.add"),
                 patch("services.account_service.config.data", {"auto_remove_invalid_accounts": False}),
             ):
-                res1 = service.enqueue_expiring_relogin_accounts()
+                res = service.enqueue_expiring_relogin_accounts()
 
-            self.assertEqual(res1["queued_expired"], 2)
-            self.assertEqual(res1["removed_expired"], 1)
-            self.assertEqual(res1["queued_expiring"], 8)
-            self.assertEqual(res1["queued_proactive"], 0)
+            self.assertEqual(res["queued_expired"], 2)
+            self.assertEqual(res["removed_expired"], 1)
+            # 未过期临期账号不置 needs_relogin，保持在线服务
+            still_valid_relogin = [
+                acc for acc in service._accounts.values()
+                if str(acc.get("email") or "").startswith("expiring_") and acc.get("needs_relogin")
+            ]
+            self.assertEqual(still_valid_relogin, [])
 
-            # 模拟前 10 个重登完成（获得 refresh_token 且 needs_relogin=False），剩余 7 个临期入队
-            for acc in list(service._accounts.values()):
-                if acc.get("needs_relogin"):
-                    acc["needs_relogin"] = False
-                    acc["refresh_token"] = "rt-upgraded"
+    def test_lossless_web_upgrade_preserves_normal_status_and_quota_on_failure(self) -> None:
+        now_ts = int(time.time())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            storage = JSONStorageBackend(Path(tmp_dir) / "accounts.json")
+            service = AccountService(storage)
+            tok_fail = _make_jwt(now_ts + 5 * 86400, sub="web-fail")
+            tok_deact = _make_jwt(now_ts + 5 * 86400 + 60, sub="web-deact")
+            service.add_account_items([
+                {
+                    "access_token": tok_fail,
+                    "email": "webfail@example.com",
+                    "password": "secret",
+                    "source_type": "web",
+                    "status": "正常",
+                    "quota": 25,
+                    "upload_quota": 15,
+                },
+                {
+                    "access_token": tok_deact,
+                    "email": "webdeact@example.com",
+                    "password": "secret",
+                    "source_type": "web",
+                    "status": "正常",
+                    "quota": 25,
+                    "upload_quota": 15,
+                },
+            ])
 
-            with patch("services.account_service.log_service.add"):
-                res2 = service.enqueue_expiring_relogin_accounts()
-            self.assertEqual(res2["queued_expiring"], 7)
-            self.assertEqual(res2["queued_proactive"], 0)
+            def fake_login(cred, account=None):
+                if cred.email == "webdeact@example.com":
+                    raise OAuthLoginError("account deactivated", code="account_deactivated", status_code=403)
+                raise OAuthLoginError("callback URL 中没有 code 参数 (target=auth.openai.com/consent, http=200)")
 
-            # 模拟临期全部完成 -> 队列空闲，应低速预升级 2 个远期 web 号
-            for acc in list(service._accounts.values()):
-                if acc.get("needs_relogin"):
-                    acc["needs_relogin"] = False
-                    acc["refresh_token"] = "rt-upgraded"
+            with (
+                patch("services.oauth_login_service.oauth_login_service.login_with_credentials", side_effect=fake_login),
+                patch("services.account_service.log_service.add"),
+                patch.object(service, "_OAUTH_RELOGIN_MIN_INTERVAL_SECONDS", 0.0),
+            ):
+                # 连续模拟 3 轮失败（手动清退避时间戳）
+                for _ in range(3):
+                    acc = service._accounts.get(tok_fail)
+                    if acc:
+                        acc["oauth_upgrade_next_retry_at"] = None
+                        acc["last_oauth_relogin_error_at"] = None
+                    service.upgrade_web_accounts_without_refresh_token()
 
-            with patch("services.account_service.log_service.add"):
-                res3 = service.enqueue_expiring_relogin_accounts()
-            self.assertEqual(res3["queued_expired"], 0)
-            self.assertEqual(res3["queued_expiring"], 0)
-            self.assertEqual(res3["queued_proactive"], 2)
+                # 第 4 轮应不再尝试已达 3 次失败上限的号
+                acc = service._accounts.get(tok_fail)
+                acc["last_oauth_relogin_error_at"] = None
+                res4 = service.upgrade_web_accounts_without_refresh_token()
 
-            # 模拟全局 OAuth 限流冷却期 -> 暂停临期/预升级入队
-            for acc in list(service._accounts.values()):
-                if acc.get("needs_relogin"):
-                    acc["needs_relogin"] = False
-                    acc["refresh_token"] = "rt-upgraded"
-            service._oauth_relogin_global_cooldown_until = time.monotonic() + 300.0
-            with patch("services.account_service.log_service.add"):
-                res4 = service.enqueue_expiring_relogin_accounts()
-            self.assertEqual(res4["queued_proactive"], 0)
+            # 停用号仍被自动删除
+            self.assertIsNone(service.get_account(tok_deact))
+            # 预升级失败 3 次的未过期号仍保持「正常」且额度完好、可被继续调度
+            kept = service.get_account(tok_fail)
+            self.assertIsNotNone(kept)
+            self.assertEqual(kept["status"], "正常")
+            self.assertFalse(kept["needs_relogin"])
+            self.assertEqual(kept["quota"], 25)
+            self.assertEqual(kept["upload_quota"], 15)
+            self.assertEqual(kept["oauth_upgrade_fail_count"], 3)
+            self.assertEqual(service.get_text_access_token(), tok_fail)
+            self.assertEqual(res4["failed"], 0)
+            self.assertEqual(res4["upgraded"], 0)
+
+    def test_recover_abnormal_accounts_probes_valid_and_relogins_expired_respecting_cooldown(self) -> None:
+        now_utc = datetime.now(timezone.utc)
+        old_ts = (now_utc - timedelta(hours=7)).isoformat()
+        recent_ts = (now_utc - timedelta(hours=1)).isoformat()
+        now_ts = int(time.time())
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            storage = JSONStorageBackend(Path(tmp_dir) / "accounts.json")
+            service = AccountService(storage)
+            tok_valid_due = _make_jwt(now_ts + 5 * 86400, sub="abn-valid-due")
+            tok_valid_cooling = _make_jwt(now_ts + 5 * 86400, sub="abn-valid-cool")
+            tok_exp_due = _make_jwt(now_ts - 3600, sub="abn-exp-due")
+            tok_perm_bad = _make_jwt(now_ts - 3600, sub="abn-perm-bad")
+            tok_new_oauth = _make_jwt(now_ts + 9 * 86400, sub="abn-exp-relogged")
+
+            service.add_account_items([
+                {
+                    "access_token": tok_valid_due,
+                    "email": "valid_due@example.com",
+                    "password": "secret",
+                    "status": "异常",
+                    "quota": 0,
+                    "last_oauth_relogin_error": "callback URL 中没有 code 参数",
+                    "last_oauth_relogin_error_at": old_ts,
+                },
+                {
+                    "access_token": tok_valid_cooling,
+                    "email": "valid_cool@example.com",
+                    "password": "secret",
+                    "status": "异常",
+                    "quota": 0,
+                    "last_oauth_relogin_error": "callback URL 中没有 code 参数",
+                    "last_oauth_relogin_error_at": recent_ts,
+                },
+                {
+                    "access_token": tok_exp_due,
+                    "email": "exp_due@example.com",
+                    "password": "secret",
+                    "status": "异常",
+                    "quota": 0,
+                    "last_oauth_relogin_error": "callback URL 中没有 code 参数",
+                    "last_oauth_relogin_error_at": old_ts,
+                },
+                {
+                    "access_token": tok_perm_bad,
+                    "email": "perm_bad@example.com",
+                    "password": "wrong",
+                    "status": "异常",
+                    "quota": 0,
+                    "last_oauth_relogin_error": "密码校验失败 (invalid_credentials)",
+                    "last_oauth_relogin_error_at": old_ts,
+                },
+            ])
+
+            class FakeBackend:
+                def __init__(self, access_token: str) -> None:
+                    self.access_token = access_token
+
+                def get_user_info(self) -> dict:
+                    return {
+                        "email": "valid_due@example.com" if self.access_token == tok_valid_due else "exp_due@example.com",
+                        "type": "free",
+                        "quota": 25,
+                        "upload_quota": 15,
+                        "status": "正常",
+                    }
+
+                def close(self) -> None:
+                    pass
+
+            with (
+                patch("services.openai_backend_api.OpenAIBackendAPI", FakeBackend),
+                patch(
+                    "services.oauth_login_service.oauth_login_service.login_with_credentials",
+                    return_value={"access_token": tok_new_oauth, "refresh_token": "rt-recovered", "id_token": ""},
+                ),
+                patch("services.account_service.log_service.add"),
+                patch.object(service, "_OAUTH_RELOGIN_MIN_INTERVAL_SECONDS", 0.0),
+            ):
+                res = service.recover_abnormal_accounts()
+
+            self.assertEqual(res["recovered_probe"], 1)
+            self.assertEqual(res["recovered_relogin"], 1)
+            self.assertEqual(res["failed"], 0)
+
+            # 1. 未过期且过冷却的异常号通过轻量探活直接恢复正常与额度
+            acct_valid = service.get_account(tok_valid_due)
+            self.assertEqual(acct_valid["status"], "正常")
+            self.assertEqual(acct_valid["quota"], 25)
+            self.assertEqual(acct_valid["abnormal_recovery_attempts"], 0)
+            # 2. 冷却未到的保持异常不打扰
+            self.assertEqual(service.get_account(tok_valid_cooling)["status"], "异常")
+            # 3. 已过期可自愈的异常号通过 OAuth 重登恢复正常并拿到 refresh_token
+            acct_relogged = service.get_account(tok_new_oauth)
+            self.assertIsNotNone(acct_relogged)
+            self.assertEqual(acct_relogged["status"], "正常")
+            self.assertEqual(acct_relogged["refresh_token"], "rt-recovered")
+            # 4. 永久密码错误异常号跳过不重试
+            acct_perm = service.get_account(tok_perm_bad)
+            self.assertEqual(acct_perm["status"], "异常")
+            self.assertEqual(acct_perm["abnormal_recovery_attempts"], 0)
+
+
+class OAuthLoginDiagnosticTests(unittest.TestCase):
+    @staticmethod
+    def _fake_resp(status_code: int, payload: dict | None = None, *, url: str = "", headers: dict | None = None):
+        body = payload or {}
+        return SimpleNamespace(
+            status_code=status_code,
+            url=url,
+            headers=headers or {},
+            text=json.dumps(body),
+            json=lambda: body,
+        )
+
+    def test_mfa_email_otp_and_callback_missing_code_diagnostics(self) -> None:
+        svc = OAuthLoginService()
+        cred = OAuthCredential(email="u@example.com", password="pw", totp_secret="JBSWY3DPEHPK3PXP")
+
+        # 场景 1：2FA 提交后遇到 email_otp_verification
+        fake_session_otp = MagicMock()
+        fake_session_otp.get.return_value = self._fake_resp(200, url="https://auth.openai.com/log-in/password")
+        fake_session_otp.post.side_effect = [
+            self._fake_resp(
+                200,
+                {"continue_url": "https://auth.openai.com/mfa-challenge/fac-1", "page": {"type": "mfa_challenge"}},
+            ),
+            self._fake_resp(200, {}),
+            self._fake_resp(
+                200,
+                {
+                    "continue_url": "https://auth.openai.com/email-verification",
+                    "page": {"type": "email_otp_verification"},
+                },
+            ),
+        ]
+        with (
+            patch("services.oauth_login_service.requests.Session", return_value=fake_session_otp),
+            patch("services.oauth_login_service.generate_totp", return_value="123456"),
+        ):
+            with self.assertRaises(OAuthLoginError) as ctx_otp:
+                svc.login_with_credentials(cred)
+        self.assertEqual(ctx_otp.exception.code, "email_otp_verification")
+
+        # 场景 2：跳转终点非 callback URL 时，报错附带 page_type 与脱敏 target 路径（不泄露敏感 query）
+        fake_session_nocode = MagicMock()
+        fake_session_nocode.get.side_effect = [
+            self._fake_resp(200, url="https://auth.openai.com/log-in/password"),
+            self._fake_resp(200, url="https://auth.openai.com/workspace?secret=hidden"),
+        ]
+        fake_session_nocode.post.return_value = self._fake_resp(
+            200,
+            {
+                "continue_url": "https://auth.openai.com/workspace?secret=hidden",
+                "page": {"type": "workspace_selection"},
+            },
+        )
+        with patch("services.oauth_login_service.requests.Session", return_value=fake_session_nocode):
+            with self.assertRaises(OAuthLoginError) as ctx_nocode:
+                svc.login_with_credentials(cred)
+        msg = str(ctx_nocode.exception)
+        self.assertIn("page=workspace_selection", msg)
+        self.assertIn("target=auth.openai.com/workspace", msg)
+        self.assertIn("http=200", msg)
+        self.assertNotIn("secret=hidden", msg)
 
 
 if __name__ == "__main__":

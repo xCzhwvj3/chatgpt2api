@@ -53,6 +53,17 @@ class AccountService:
     _WATCHER_PROACTIVE_UPGRADE_BATCH_SIZE = 2
     _WATCHER_LIMITED_NO_RESET_REPROBE_SECONDS = 60 * 60
     _TEXT_FAIL_COOLDOWN_SECONDS = 30.0
+    _OAUTH_UPGRADE_MAX_FAILS = 3
+    _OAUTH_UPGRADE_RETRY_BACKOFF_SECONDS = (6 * 60 * 60, 24 * 60 * 60)
+    _ABNORMAL_RECOVERY_COOLDOWN_SECONDS = 6 * 60 * 60
+    _ABNORMAL_RECOVERY_MAX_ATTEMPTS = 3
+    _ABNORMAL_RECOVERY_BATCH_SIZE = 2
+    _PERMANENT_ABNORMAL_KEYWORDS = (
+        "invalid_credentials",
+        "密码错误",
+        "invalid email or password",
+        "missing_totp_secret",
+    )
     # 命中这些错误说明旧会话或 refresh_token 已被上游吊销，需回退走标准 OAuth 重登换新会话
     _OAUTH_RELOGIN_TRIGGER_KEYWORDS = (
         "refresh_token_invalidated",
@@ -752,6 +763,10 @@ class AccountService:
         normalized["needs_relogin"] = bool(normalized.get("needs_relogin"))
         normalized["needs_relogin_at"] = normalized.get("needs_relogin_at") or None
         normalized["relogin_fail_count"] = max(0, int(normalized.get("relogin_fail_count") or 0))
+        normalized["oauth_upgrade_fail_count"] = max(0, int(normalized.get("oauth_upgrade_fail_count") or 0))
+        normalized["oauth_upgrade_next_retry_at"] = normalized.get("oauth_upgrade_next_retry_at") or None
+        normalized["abnormal_recovery_attempts"] = max(0, int(normalized.get("abnormal_recovery_attempts") or 0))
+        normalized["last_abnormal_recovery_at"] = normalized.get("last_abnormal_recovery_at") or None
         normalized["created_at"] = normalized.get("created_at") or AccountService._now()
         return normalized
 
@@ -1069,6 +1084,10 @@ class AccountService:
             next_item["needs_relogin"] = False
             next_item["needs_relogin_at"] = None
             next_item["relogin_fail_count"] = 0
+            next_item["oauth_upgrade_fail_count"] = 0
+            next_item["oauth_upgrade_next_retry_at"] = None
+            next_item["abnormal_recovery_attempts"] = 0
+            next_item["last_abnormal_recovery_at"] = None
             next_item["invalid_count"] = 0
             next_item["last_invalid_at"] = None
             next_item["last_refresh_error"] = None
@@ -1666,13 +1685,72 @@ class AccountService:
         return queued, removed
 
     def enqueue_expiring_relogin_accounts(self) -> dict[str, int]:
-        """巡检无 refresh_token 的账号：已过期立即隔离重登；临期 24h 内背压分批重登；队列空闲时低速预升级。"""
-        mono_now = time.monotonic()
+        """巡检无 refresh_token 且本地已过期的账号：有账密立刻入队故障重登，无账密走异常/移除。"""
         expired_tokens: list[str] = []
+        with self._lock:
+            for account in self._accounts.values():
+                if account.get("status") in {"禁用", "异常"} or account.get("needs_relogin"):
+                    continue
+                if str(account.get("refresh_token") or "").strip():
+                    continue
+                token = str(account.get("access_token") or "").strip()
+                if not token:
+                    continue
+                remaining = self._token_expires_in(token)
+                if remaining is not None and remaining <= 0:
+                    expired_tokens.append(token)
+
+        queued_expired, removed_expired = self._handle_expired_without_refresh_tokens(
+            expired_tokens,
+            "watcher:expired_without_refresh_token",
+        )
+        return {
+            "queued_expired": queued_expired,
+            "removed_expired": removed_expired,
+        }
+
+    def _record_oauth_upgrade_failure(
+        self,
+        access_token: str,
+        *,
+        pause_immediately: bool = False,
+    ) -> int:
+        """记录未过期 web 账号预升级失败并设置退避，不修改账号 status 与 quota。"""
+        now = datetime.now(timezone.utc)
+        persisted_token = ""
+        fail_count = 0
+        with self._lock:
+            resolved = self._resolve_access_token_locked(access_token)
+            current = self._accounts.get(resolved)
+            if current is None:
+                return 0
+            next_item = dict(current)
+            prev_fails = max(0, int(current.get("oauth_upgrade_fail_count") or 0))
+            fail_count = self._OAUTH_UPGRADE_MAX_FAILS if pause_immediately else (prev_fails + 1)
+            next_item["oauth_upgrade_fail_count"] = fail_count
+            if fail_count >= self._OAUTH_UPGRADE_MAX_FAILS:
+                next_item["oauth_upgrade_next_retry_at"] = None
+            else:
+                backoff_idx = min(fail_count - 1, len(self._OAUTH_UPGRADE_RETRY_BACKOFF_SECONDS) - 1)
+                backoff_secs = self._OAUTH_UPGRADE_RETRY_BACKOFF_SECONDS[backoff_idx]
+                next_item["oauth_upgrade_next_retry_at"] = (now + timedelta(seconds=backoff_secs)).isoformat()
+            account = self._normalize_account(next_item)
+            if account is not None:
+                self._accounts[resolved] = account
+                persisted_token = resolved
+        if persisted_token:
+            self._persist_upsert_tokens([persisted_token])
+        return fail_count
+
+    def upgrade_web_accounts_without_refresh_token(self) -> dict[str, int]:
+        """无损预升级仍有效的无 refresh_token 账号：不置 needs_relogin，失败不标异常不清额度。"""
+        now = datetime.now(timezone.utc)
+        mono_now = time.monotonic()
         expiring_candidates: list[tuple[int, str]] = []
         proactive_candidates: list[tuple[int, str]] = []
         with self._lock:
-            global_cooldown_active = mono_now < self._oauth_relogin_global_cooldown_until
+            if mono_now < self._oauth_relogin_global_cooldown_until:
+                return {"upgraded": 0, "failed": 0, "removed": 0, "skipped": 0}
             pending_relogin_count = sum(
                 1
                 for account in self._accounts.values()
@@ -1683,15 +1761,20 @@ class AccountService:
                     continue
                 if str(account.get("refresh_token") or "").strip():
                     continue
+                if not self._has_oauth_relogin_credentials(account):
+                    continue
+                if int(account.get("oauth_upgrade_fail_count") or 0) >= self._OAUTH_UPGRADE_MAX_FAILS:
+                    continue
+                next_retry_at = self._parse_time(account.get("oauth_upgrade_next_retry_at"))
+                if next_retry_at is not None and next_retry_at > now:
+                    continue
+                if self._recent_oauth_relogin_error(account):
+                    continue
                 token = str(account.get("access_token") or "").strip()
                 if not token:
                     continue
                 remaining = self._token_expires_in(token)
-                has_oauth_creds = self._has_oauth_relogin_credentials(account)
                 if remaining is not None and remaining <= 0:
-                    expired_tokens.append(token)
-                    continue
-                if not has_oauth_creds or self._recent_oauth_relogin_error(account):
                     continue
                 if remaining is not None and remaining <= self._ACCESS_TOKEN_REFRESH_SKEW_SECONDS:
                     expiring_candidates.append((remaining, token))
@@ -1699,51 +1782,290 @@ class AccountService:
                     sort_remaining = remaining if remaining is not None else (1 << 60)
                     proactive_candidates.append((sort_remaining, token))
 
-        queued_expired, removed_expired = self._handle_expired_without_refresh_tokens(
-            expired_tokens,
-            "watcher:expired_without_refresh_token",
-        )
+        targets: list[tuple[str, str]] = []
+        if expiring_candidates:
+            expiring_candidates.sort(key=lambda item: item[0])
+            for _, tok in expiring_candidates[: self._WATCHER_EXPIRING_RELOGIN_BATCH_SIZE]:
+                targets.append((tok, "watcher:expiring_oauth_upgrade"))
+        elif (
+            proactive_candidates
+            and pending_relogin_count == 0
+            and self._WATCHER_PROACTIVE_UPGRADE_BATCH_SIZE > 0
+        ):
+            proactive_candidates.sort(key=lambda item: item[0])
+            for _, tok in proactive_candidates[: self._WATCHER_PROACTIVE_UPGRADE_BATCH_SIZE]:
+                targets.append((tok, "watcher:proactive_oauth_upgrade"))
 
-        queued_expiring = 0
-        queued_proactive = 0
-        effective_pending = pending_relogin_count + queued_expired
-        if not global_cooldown_active:
-            if expiring_candidates and effective_pending < self._WATCHER_EXPIRING_RELOGIN_QUEUE_LIMIT:
-                expiring_candidates.sort(key=lambda item: item[0])
-                slots = min(
-                    self._WATCHER_EXPIRING_RELOGIN_BATCH_SIZE,
-                    self._WATCHER_EXPIRING_RELOGIN_QUEUE_LIMIT - effective_pending,
+        upgraded = 0
+        failed = 0
+        removed = 0
+        skipped = 0
+        from services.protocol.conversation import is_tls_connection_error
+
+        for target_token, event_name in targets:
+            with self._lock:
+                if time.monotonic() < self._oauth_relogin_global_cooldown_until:
+                    break
+                initial_token = self._resolve_access_token_locked(target_token)
+                initial_account = self._accounts.get(initial_token)
+                if (
+                    not initial_account
+                    or initial_account.get("status") in {"禁用", "异常"}
+                    or initial_account.get("needs_relogin")
+                    or str(initial_account.get("refresh_token") or "").strip()
+                ):
+                    skipped += 1
+                    continue
+                active_token = str(initial_account.get("access_token") or initial_token or target_token)
+                account_lock = self._token_refresh_locks.setdefault(active_token, Lock())
+
+            with account_lock:
+                resolved_token, account = self._get_account_for_token(target_token)
+                if (
+                    not account
+                    or account.get("status") in {"禁用", "异常"}
+                    or account.get("needs_relogin")
+                    or str(account.get("refresh_token") or "").strip()
+                ):
+                    skipped += 1
+                    continue
+                current_token = str(account.get("access_token") or resolved_token or target_token)
+                if self._is_token_locally_expired(current_token):
+                    skipped += 1
+                    continue
+                ok, _new_token, err_code, err_msg = self._attempt_oauth_relogin_locked(
+                    current_token,
+                    account,
+                    event_name,
+                    respect_backoff=True,
+                    acquire_timeout=5.0,
                 )
-                for _, token in expiring_candidates[:slots]:
-                    if self.mark_account_needs_relogin(
-                        token,
-                        "watcher:expiring_without_refresh_token",
-                        reason="access_token expiring without refresh_token",
-                        force_oauth=True,
-                    ):
-                        queued_expiring += 1
-                        effective_pending += 1
-
-            if (
-                proactive_candidates
-                and effective_pending == 0
-                and self._WATCHER_PROACTIVE_UPGRADE_BATCH_SIZE > 0
-            ):
-                proactive_candidates.sort(key=lambda item: item[0])
-                for _, token in proactive_candidates[: self._WATCHER_PROACTIVE_UPGRADE_BATCH_SIZE]:
-                    if self.mark_account_needs_relogin(
-                        token,
-                        "watcher:proactive_oauth_upgrade",
-                        reason="proactive upgrade web account without refresh_token",
-                        force_oauth=True,
-                    ):
-                        queued_proactive += 1
+                if ok:
+                    upgraded += 1
+                elif err_code == "account_deactivated":
+                    removed += 1
+                elif err_code == "relogin_rate_limited":
+                    skipped += 1
+                    break
+                elif err_code in {"relogin_backoff", "relogin_busy"} or is_tls_connection_error(err_msg):
+                    skipped += 1
+                else:
+                    pause_now = err_code in {"invalid_credentials", "email_otp_verification", "missing_totp_secret"}
+                    self._record_oauth_upgrade_failure(current_token, pause_immediately=pause_now)
+                    failed += 1
 
         return {
-            "queued_expired": queued_expired,
-            "removed_expired": removed_expired,
-            "queued_expiring": queued_expiring,
-            "queued_proactive": queued_proactive,
+            "upgraded": upgraded,
+            "failed": failed,
+            "removed": removed,
+            "skipped": skipped,
+        }
+
+    @classmethod
+    def _is_permanent_abnormal_error(cls, account: dict) -> bool:
+        combined = " ".join(
+            str(account.get(field) or "")
+            for field in ("last_oauth_relogin_error", "last_refresh_error")
+        ).lower()
+        return any(kw in combined for kw in cls._PERMANENT_ABNORMAL_KEYWORDS)
+
+    def _record_abnormal_recovery_attempt(
+        self,
+        access_token: str,
+        *,
+        increment_attempt: bool = True,
+        exhaust_attempts: bool = False,
+    ) -> int:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        persisted_token = ""
+        attempts = 0
+        with self._lock:
+            resolved = self._resolve_access_token_locked(access_token)
+            current = self._accounts.get(resolved)
+            if current is None:
+                return 0
+            next_item = dict(current)
+            prev_attempts = max(0, int(current.get("abnormal_recovery_attempts") or 0))
+            if exhaust_attempts:
+                attempts = self._ABNORMAL_RECOVERY_MAX_ATTEMPTS
+            elif increment_attempt:
+                attempts = prev_attempts + 1
+            else:
+                attempts = prev_attempts
+            next_item["abnormal_recovery_attempts"] = attempts
+            next_item["last_abnormal_recovery_at"] = now_iso
+            account = self._normalize_account(next_item)
+            if account is not None:
+                self._accounts[resolved] = account
+                persisted_token = resolved
+        if persisted_token:
+            self._persist_upsert_tokens([persisted_token])
+        return attempts
+
+    def recover_abnormal_accounts(self) -> dict[str, int]:
+        """对可自愈「异常」账号执行低频自动恢复：未过期先轻量探活，已过期再低频 OAuth 重登。"""
+        now = datetime.now(timezone.utc)
+        mono_now = time.monotonic()
+        candidates: list[tuple[int, float, str, bool]] = []
+        with self._lock:
+            global_cooldown_active = mono_now < self._oauth_relogin_global_cooldown_until
+            for account in self._accounts.values():
+                if account.get("status") != "异常" or account.get("needs_relogin"):
+                    continue
+                if int(account.get("abnormal_recovery_attempts") or 0) >= self._ABNORMAL_RECOVERY_MAX_ATTEMPTS:
+                    continue
+                token = str(account.get("access_token") or "").strip()
+                if not token:
+                    continue
+                anchor = (
+                    self._parse_time(account.get("last_abnormal_recovery_at"))
+                    or self._parse_time(account.get("last_oauth_relogin_error_at"))
+                    or self._parse_time(account.get("last_refresh_error_at"))
+                    or self._parse_time(account.get("last_invalid_at"))
+                )
+                if anchor is not None and (now - anchor).total_seconds() < self._ABNORMAL_RECOVERY_COOLDOWN_SECONDS:
+                    continue
+                remaining = self._token_expires_in(token)
+                token_still_valid = remaining is None or remaining > 0
+                has_oauth_creds = self._has_oauth_relogin_credentials(account)
+                is_permanent = self._is_permanent_abnormal_error(account)
+                if not token_still_valid:
+                    if not has_oauth_creds or is_permanent or global_cooldown_active:
+                        continue
+                anchor_ts = anchor.timestamp() if anchor is not None else 0.0
+                # 未过期可轻量探活的账号优先恢复
+                priority = 0 if token_still_valid else 1
+                candidates.append((priority, anchor_ts, token, token_still_valid))
+
+        if not candidates:
+            return {"recovered_probe": 0, "recovered_relogin": 0, "removed": 0, "failed": 0}
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        recovered_probe = 0
+        recovered_relogin = 0
+        removed = 0
+        failed = 0
+
+        from services.openai_backend_api import InvalidAccessTokenError, OpenAIBackendAPI
+        from services.protocol.conversation import is_tls_connection_error, is_upstream_403_error
+
+        for _, _, target_token, token_still_valid in candidates[: self._ABNORMAL_RECOVERY_BATCH_SIZE]:
+            resolved_token, account = self._get_account_for_token(target_token)
+            if not account or account.get("status") != "异常" or account.get("needs_relogin"):
+                continue
+            current_token = str(account.get("access_token") or resolved_token or target_token)
+            need_oauth_relogin = not token_still_valid
+
+            if token_still_valid:
+                try:
+                    backend = OpenAIBackendAPI(current_token)
+                    try:
+                        info = backend.get_user_info()
+                    finally:
+                        backend.close()
+                except InvalidAccessTokenError:
+                    need_oauth_relogin = True
+                except Exception as exc:
+                    if is_upstream_403_error(exc) or is_tls_connection_error(str(exc)):
+                        self._record_abnormal_recovery_attempt(current_token, increment_attempt=False)
+                    else:
+                        self._record_abnormal_recovery_attempt(current_token, increment_attempt=True)
+                        failed += 1
+                    continue
+                else:
+                    if info.pop("is_deactivated", False):
+                        email = str(info.get("email") or account.get("email") or "").strip()
+                        self.delete_accounts([current_token], quiet=True)
+                        log_service.add(
+                            LOG_TYPE_ACCOUNT,
+                            "账号已停用-自动移除",
+                            {
+                                "source": "watcher:abnormal_recovery_probe",
+                                "token": anonymize_token(current_token),
+                                "email": email,
+                                "error": "账号已被禁用 (is_deactivated)",
+                            },
+                        )
+                        removed += 1
+                        continue
+                    info["invalid_count"] = 0
+                    info["last_invalid_at"] = None
+                    info["last_refresh_error"] = None
+                    info["last_refresh_error_at"] = None
+                    info["last_oauth_relogin_error"] = None
+                    info["last_oauth_relogin_error_at"] = None
+                    info["needs_relogin"] = False
+                    info["needs_relogin_at"] = None
+                    info["relogin_fail_count"] = 0
+                    info["abnormal_recovery_attempts"] = 0
+                    info["last_abnormal_recovery_at"] = None
+                    self.update_account(current_token, info, quiet=True)
+                    log_service.add(
+                        LOG_TYPE_ACCOUNT,
+                        "异常账号自动探活恢复",
+                        {
+                            "source": "watcher:abnormal_recovery_probe",
+                            "token": anonymize_token(current_token),
+                            "email": str(info.get("email") or account.get("email") or "").strip(),
+                        },
+                    )
+                    recovered_probe += 1
+                    continue
+
+            if not need_oauth_relogin:
+                continue
+
+            if (
+                not self._has_oauth_relogin_credentials(account)
+                or self._is_permanent_abnormal_error(account)
+                or time.monotonic() < self._oauth_relogin_global_cooldown_until
+            ):
+                self._record_abnormal_recovery_attempt(current_token, increment_attempt=True)
+                failed += 1
+                continue
+
+            with self._lock:
+                resolved_lock_token = self._resolve_access_token_locked(current_token)
+                account_lock = self._token_refresh_locks.setdefault(resolved_lock_token, Lock())
+
+            with account_lock:
+                latest_token, latest_account = self._get_account_for_token(current_token)
+                if not latest_account or latest_account.get("status") != "异常" or latest_account.get("needs_relogin"):
+                    continue
+                active_token = str(latest_account.get("access_token") or latest_token or current_token)
+                ok, new_token, err_code, err_msg = self._attempt_oauth_relogin_locked(
+                    active_token,
+                    latest_account,
+                    "watcher:abnormal_recovery",
+                    respect_backoff=True,
+                    acquire_timeout=5.0,
+                )
+                if ok and new_token:
+                    recovered_relogin += 1
+                    try:
+                        self.fetch_remote_info(new_token, event="watcher:abnormal_recovery:post_relogin")
+                    except Exception:
+                        pass
+                elif err_code == "account_deactivated":
+                    removed += 1
+                elif err_code == "relogin_rate_limited":
+                    break
+                elif err_code in {"relogin_backoff", "relogin_busy"} or is_tls_connection_error(err_msg):
+                    self._record_abnormal_recovery_attempt(active_token, increment_attempt=False)
+                else:
+                    exhaust = err_code in {"invalid_credentials", "missing_totp_secret"}
+                    self._record_abnormal_recovery_attempt(
+                        active_token,
+                        increment_attempt=True,
+                        exhaust_attempts=exhaust,
+                    )
+                    failed += 1
+
+        return {
+            "recovered_probe": recovered_probe,
+            "recovered_relogin": recovered_relogin,
+            "removed": removed,
+            "failed": failed,
         }
 
     def list_refresh_token_keepalive_tokens(self) -> list[str]:
@@ -3164,6 +3486,8 @@ class AccountService:
         result["needs_relogin"] = False
         result["needs_relogin_at"] = None
         result["relogin_fail_count"] = 0
+        result["abnormal_recovery_attempts"] = 0
+        result["last_abnormal_recovery_at"] = None
         existing = self.get_account(active_token)
         now = datetime.now(timezone.utc)
         if existing and self._is_text_cooldown_active(existing, now):
